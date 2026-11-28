@@ -47,8 +47,8 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.240"
-API_BUILD_ID = "0.262-srgb-release"
+VERSION = "0.241"
+API_BUILD_ID = "0.264-audit"
 
 # Общая идентичность приложения и служебных путей.
 APP = {
@@ -78,6 +78,7 @@ FORGE_REFERENCE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 # Лимит одного JSON-сообщения от JSX.
 MAX_API_MESSAGE = 32 * 1024 * 1024
+API_MESSAGE_RECEIVE_TIMEOUT_SECONDS = 10.0
 
 # Handshake заменяет эти значения и сохраняет их в runtime.json.
 # Границы синхронизированы с глобальными настройками JSX.
@@ -1113,6 +1114,8 @@ def _translate_prompt(source_text: str, preferred: str) -> Dict[str, str]:
                 len(source_text),
             )
             return {"text": translated, "server": server_id}
+        except CancelledError:
+            raise
         except urllib.error.HTTPError as exc:
             TRANSLATION_FAILED_UNTIL[server_id] = time.monotonic() + 300
             failures.append(f"{server_id}: HTTP {exc.code}")
@@ -2215,13 +2218,16 @@ class ComfyClient:
             )
         return _save_image_content_for_photoshop(raw, destination, "jpg")
 
+    @staticmethod
     def format_node_errors(node_errors: Any) -> str:
         if not isinstance(node_errors, dict):
             return f"Workflow validation error: {node_errors}"
         lines = ["ComfyUI rejected the workflow:"]
         for node_id, data in node_errors.items():
             title = deep_get(data, ["class_type"], "")
-            errors = data.get("errors", []) if isinstance(data, dict) else []
+            errors = data.get("errors") if isinstance(data, dict) else []
+            if not isinstance(errors, list):
+                errors = [] if errors is None else [errors]
             lines.append(f"\nNode {node_id}{' — ' + str(title) if title else ''}")
             for item in errors:
                 if isinstance(item, dict):
@@ -7543,28 +7549,30 @@ def send_data_to_jsx(message: Dict[str, Any], retries: int = 20) -> bool:
         len(payload),
     )
 
-    with REPLY_LOCK:
-        for attempt in range(retries):
-            transport = getattr(GENERATION_IO, "transport", None)
-            if transport is not None:
-                transport.check()
-            try:
+    for attempt in range(retries):
+        transport = getattr(GENERATION_IO, "transport", None)
+        if transport is not None:
+            transport.check()
+        try:
+            # Потерянный listener одного запроса не удерживает очередь ответов
+            # во время всех повторов и не блокирует подтверждение отмены.
+            with REPLY_LOCK:
                 with socket.create_connection(
                     (API_HOST, API_REPLY_PORT), timeout=2.0
                 ) as sock:
                     sock.settimeout(10.0)
                     sock.sendall(payload)
-                return True
-            except OSError as exc:
-                if attempt + 1 < retries:
-                    time.sleep(0.05)
-                else:
-                    LOGGER.error(
-                        "Could not send JSX response: type=%s request=%s error=%s",
-                        message.get("type"),
-                        message.get("request_id"),
-                        exc,
-                    )
+            return True
+        except OSError as exc:
+            if attempt + 1 < retries:
+                time.sleep(0.05)
+            else:
+                LOGGER.error(
+                    "Could not send JSX response: type=%s request=%s error=%s",
+                    message.get("type"),
+                    message.get("request_id"),
+                    exc,
+                )
     return False
 
 
@@ -9688,6 +9696,11 @@ class ReleaseUpdates:
         with self.lock:
             self.active_requests = max(0, self.active_requests - 1)
             self.last_completed = time.monotonic()
+        touch_activity()
+
+    def has_active_requests(self) -> bool:
+        with self.lock:
+            return self.active_requests > 0
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
@@ -9728,6 +9741,12 @@ class ReleaseUpdates:
         )
 
     def check_once(self) -> None:
+        # После проверки не перечитываем JSON каждую секунду до следующего дня.
+        # Состояние и настройка по-прежнему читаются при handshake/изменении UI.
+        now = time.time()
+        with self.lock:
+            if self.last_attempt and 0 <= now - self.last_attempt < UPDATE_CHECK_INTERVAL:
+                return
         if not self._idle():
             return
         now = time.time()
@@ -9742,6 +9761,7 @@ class ReleaseUpdates:
                 attempted = 0.0
             attempted = max(attempted, self.last_attempt)
             if 0 <= now - attempted < UPDATE_CHECK_INTERVAL:
+                self.last_attempt = attempted
                 return
             # Даже неудачные запросы ограничены по частоте, в том числе после рестарта.
             self.last_attempt = now
@@ -10174,6 +10194,8 @@ def handle_command(command: Dict[str, Any]) -> None:
 
 
 def receive_json_message(client_socket: socket.socket) -> Dict[str, Any]:
+    # Незавершённая запись/оборванный запускатель не оставляет вечный recv().
+    client_socket.settimeout(API_MESSAGE_RECEIVE_TIMEOUT_SECONDS)
     chunks: List[bytes] = []
     total = 0
     client_socket.settimeout(5.0)
@@ -10211,6 +10233,10 @@ def handle_client(client_socket: socket.socket) -> None:
             UPDATES.request_started()
             update_request_started = True
             handle_command(command)
+    except TimeoutError:
+        # Полного command/request_id ещё нет; не посылаем бесхозный ответ
+        # в listener следующего запуска Photoshop.
+        LOGGER.info("Incomplete local API request timed out")
     except UserVisibleError as exc:
         error_answer(exc)
     except Exception:
@@ -10293,6 +10319,7 @@ def idle_watcher() -> None:
         if (
             RUNTIME.idle_timeout_seconds > 0
             and idle > RUNTIME.idle_timeout_seconds
+            and not UPDATES.has_active_requests()
             and not GENERATION.active
             and not GENERATION.queued
             and GENERATION_QUEUE.empty()

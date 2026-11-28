@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.263",
+	VER = "0.264",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -40,7 +40,7 @@ var APP = {
 	API_PORT_SEND = 6380,
 	API_PORT_LISTEN = 6381,
 	API_PROTOCOL = 3,
-	API_BUILD_ID = "0.262-srgb-release",
+	API_BUILD_ID = "0.264-audit",
 	// Пользовательские runtime-таймауты имеют те же default/границы в JSX и Python.
 	GENERATION_TIMEOUT_DEFAULT = 20 * 60,
 	GENERATION_TIMEOUT_MIN = 30,
@@ -5841,8 +5841,10 @@ function BridgeApi() {
 	function sendCommand(command) {
 		var sender = new Socket();
 		if (!sender.open(API_HOST + ":" + API_PORT_SEND, "UTF-8")) throw new Error(str.errApiConnection);
-		try { sender.writeln(jsonStringify(command)); }
-		finally { sender.close(); }
+		try {
+			if (sender.writeln(jsonStringify(command)) === false)
+				throw new Error(str.errApiConnection);
+		} finally { sender.close(); }
 	}
 	function pollListener(listener, options) {
 		options = options || {};
@@ -6492,21 +6494,29 @@ function Config() {
 		if (presetFile) { self.loadPresetFile(presetFile); return; }
 		var loaded = {};
 		try { descriptorCodec.readInto(loaded, app.playbackParameters); }
-		catch (_) { loaded = {}; }
+		catch (readError) {
+			throw new Error(str.errActionSettingsInvalid + "\n\n" + errorMessageText(readError));
+		}
+		if (loaded.actionDataVersion !== 1 || !isValidGenerationSnapshot(loaded))
+			throw new Error(str.errActionSettingsInvalid);
 		delete loaded.actionDataVersion;
 		applyLoadedData(loaded);
 	};
+	function isValidGenerationSnapshot(loaded) {
+		if (!isObjectMap(loaded)) return false;
+		var forge = loaded.activeBackend == BACKEND_FORGE,
+			selected = forge ? loaded.selectedForgePreset : loaded.selectedWorkflow,
+			profiles = forge ? loaded.forgeProfiles : loaded.workflowProfiles;
+		return (forge || loaded.activeBackend == BACKEND_COMFY) && !!selected &&
+			isObjectMap(profiles) && isObjectMap(profiles[selected]) && isObjectMap(profiles[selected].values);
+	}
 	this.loadPresetFile = function (file) {
 		var loaded;
 		try { loaded = readSettingsData(file); }
 		catch (readError) { throw new Error(str.errPresetFileInvalid + "\n" + file.fsName + "\n\n" + errorMessageText(readError)); }
 		if (!loaded || loaded.presetFileType != APP.uuid || loaded.presetFileVersion !== 1 || loaded.actionDataVersion !== 1)
 			throw new Error(str.errPresetFileInvalid + "\n" + file.fsName);
-		var forge = loaded.activeBackend == BACKEND_FORGE,
-			selected = forge ? loaded.selectedForgePreset : loaded.selectedWorkflow,
-			profiles = forge ? loaded.forgeProfiles : loaded.workflowProfiles;
-		if ((loaded.activeBackend != BACKEND_FORGE && loaded.activeBackend != BACKEND_COMFY) ||
-			!selected || !isObjectMap(profiles) || !isObjectMap(profiles[selected]) || !isObjectMap(profiles[selected].values))
+		if (!isValidGenerationSnapshot(loaded))
 			throw new Error(str.errPresetFileInvalid + "\n" + file.fsName);
 		delete loaded.presetFileType;
 		delete loaded.presetFileVersion;
@@ -7213,6 +7223,7 @@ function Locale() {
 		exportPresetTitle: ["Сохранить параметры генерации", "Save generation settings"],
 		confirmPresetOverwrite: ["Заменить существующий файл параметров?", "Replace the existing settings file?"],
 		errUnexpectedPlaybackDialog: ["Внутренняя ошибка: попытка открыть главное окно при выполнении сохранённых параметров.", "Internal error: attempted to open the main dialog while running saved settings."],
+		errActionSettingsInvalid: ["Не удалось прочитать записанные параметры экшена: данные повреждены или имеют неподдерживаемый формат. Откройте настройки шага и запишите параметры заново.", "Could not read the recorded action settings: data is damaged or uses an unsupported format. Open the step settings and record the parameters again."],
 		errPresetFileMissing: ["Файл параметров не найден:", "Settings file not found:"],
 		errPresetFileArguments: ["Передайте путь только к одному файлу параметров.", "Pass only one settings file path."],
 		errPresetFileInvalid: ["Файл повреждён или не является поддерживаемым файлом параметров img2img helper:", "The file is damaged or is not a supported img2img helper settings file:"],
