@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.262",
+	VER = "0.263",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -89,7 +89,7 @@ var APP = {
 	MAIN_UI_BACKEND_BOTTOM_MARGIN = 0,
 	MAIN_UI_SELECTOR_TOP_MARGIN = 5,
 	MAIN_UI_SELECTOR_BOTTOM_MARGIN = 5,
-	PROMPT_HISTORY_LIMIT = 100,
+	PROMPT_HISTORY_LIMIT = 10,
 	DESC_PROFILE_CLEANUP_INTERVAL = 100,
 	BACKEND_COMFY = "comfy",
 	BACKEND_FORGE = "forge",
@@ -564,7 +564,7 @@ function mainDialog(selection, initial, responseSeconds) {
 			noticeKeysShown: {},
 			workflowDiagnosticSignature: "",
 			emptyDropdownIds: initial.emptyDropdownIds instanceof Array ? initial.emptyDropdownIds : [],
-			controls: {}, forgeLoraControl: null, comfyMainLabels: {}, promptHistories: {}, result: null
+			controls: {}, forgeLoraControl: null, comfyMainLabels: {}, result: null
 		},
 		mainControlLayout = [
 			{ prefix: "checkpoint" },
@@ -1350,14 +1350,7 @@ function mainDialog(selection, initial, responseSeconds) {
 			backend: backend.schemaBackend(state.schema),
 			profile: profile
 		};
-		if (definition.id == "positive_prompt" || definition.id == "negative_prompt")
-			dynamicOptions.promptHistory = promptHistory(definition.id);
 		state.controls[definition.id] = ui.addDynamic(parent, displayDefinition, stored, preferredWidth, dynamicOptions);
-	}
-	function promptHistory(controlId) {
-		var key = controlId == "negative_prompt" ? "negative" : "positive";
-		if (!(state.promptHistories[key] instanceof Array)) state.promptHistories[key] = [];
-		return state.promptHistories[key];
 	}
 
 	// Сохраняет только реально созданные (видимые) контролы. Скрытые поля
@@ -2480,6 +2473,9 @@ function GenerationRuntime() {
 			},
 				progressTitles = buildGenerationProgressTitles(currentBackend, schema, values),
 				timingKey = currentBackend + ":" + String(schema.workflow_id || schema.workspace_id || schema.relative_path || "default");
+			// В историю попадают только полные значения при запуске генерации.
+			// Экспорт DESC и редактирование главного окна сюда не заходят.
+			action.rememberGenerationPrompts(values);
 			generationProgress.begin({
 				command: command,
 				titles: progressTitles,
@@ -2971,6 +2967,14 @@ function ActionRuntime() {
 		}
 		cfg.save();
 		cfg.saveToAction();
+	};
+	this.rememberGenerationPrompts = function (values) {
+		if (!cfg.rememberGenerationPrompts(values)) return;
+		// Записанный Action/DESC не заменяет текущие профили и параметры ПК.
+		if (globalSettings) {
+			cfg.copyPromptUndoTo(globalSettings);
+			globalSettings.save();
+		} else cfg.save();
 	};
 	this.saveAfterError = function () {
 		// До показа интерфейса тихий запуск не изменяет DESC или Action.
@@ -3743,6 +3747,57 @@ function MessageCenter() {
 // Фабрики возвращают контроллеры с getValue(), но сами живые ScriptUI-элементы
 // никогда не переносятся между окнами или пересозданными контейнерами.
 // ---
+// История полных промптов, общая для пресетов, отдельно для Prompt/Negative.
+// Версия отличает её от прежних частичных checkpoint-строк: их не переносим.
+function cleanGenerationPromptHistory(value) {
+	var result = { generationHistoryVersion: 1, positive: [], negative: [] };
+	if (!isObjectMap(value) || value.generationHistoryVersion !== 1) return result;
+	var contexts = ["positive", "negative"];
+	for (var i = 0; i < contexts.length; i++) {
+		var key = contexts[i], source = value[key], items = result[key];
+		if (!(source instanceof Array)) continue;
+		for (var j = 0; j < source.length; j++) {
+			if (typeof source[j] != "string") continue;
+			for (var k = items.length - 1; k >= 0; k--)
+				if (items[k] == source[j]) items.splice(k, 1);
+			items.push(source[j]);
+			while (items.length > PROMPT_HISTORY_LIMIT) items.shift();
+		}
+	}
+	return result;
+}
+// Перемещение не удаляет записи. Черновик занимает отдельную временную
+// позицию и никогда не попадает в постоянную историю без генерации.
+function PromptHistoryCursor(entries, current) {
+	var items = entries.slice(0), position = items.length, draft = "", lastValue = "", hasDraft = true;
+	this.reset = function (value) {
+		draft = lastValue = String(value);
+		position = items.length;
+		hasDraft = true;
+		for (var i = items.length - 1; i >= 0; i--)
+			if (items[i] == lastValue) { position = i; hasDraft = false; break; }
+	};
+	this.step = function (value, direction) {
+		value = String(value);
+		if (value != lastValue) {
+			// Любое редактирование создаёт новый черновик, сохраняя весь список.
+			draft = lastValue = value;
+			position = items.length;
+			hasDraft = true;
+		}
+		var next = position + (direction > 0 ? 1 : -1),
+			lastPosition = hasDraft ? items.length : items.length - 1;
+		while (next >= 0 && next <= lastPosition) {
+			var candidate = next == items.length ? draft : String(items[next]);
+			position = next;
+			if (candidate != value) { lastValue = candidate; return candidate; }
+			next += direction > 0 ? 1 : -1;
+		}
+		return value;
+	};
+	this.reset(current);
+}
+
 function UI() {
 	var self = this;
 	this.mainWindowWidth = 360;
@@ -4802,9 +4857,8 @@ function UI() {
 		var context = schema.id == "negative_prompt" ? "negative" : "positive",
 			presetStore = cfg.getPromptPresetStore(context),
 			profile = options && options.profile ? options.profile : null,
-			history = options && options.promptHistory instanceof Array ? options.promptHistory : [],
-			lastText = String(storedValue === undefined ? "" : storedValue),
-			applyingHistory = false,
+			history = new PromptHistoryCursor(cfg.getGenerationPromptHistory(context),
+				String(storedValue === undefined ? "" : storedValue)),
 			storedPresetName = profile && profile.selectedPromptPresets
 				? String(profile.selectedPromptPresets[context] || "")
 				: "";
@@ -4813,8 +4867,8 @@ function UI() {
 		title.helpTip = self.help(schema);
 		translate.text = str.translate + " → EN";
 		translate.helpTip = str.translatePromptHelp;
-		edit.text = lastText;
-		seedSavedHistory();
+		edit.text = String(storedValue === undefined ? "" : storedValue);
+		edit.helpTip = str.promptGenerationHistoryHelp;
 		fillPresets(storedPresetName);
 		rememberSelectedPreset();
 		updateControlState();
@@ -4855,24 +4909,19 @@ function UI() {
 			rememberSelectedPreset();
 			updateControlState();
 		};
-		edit.onChanging = function () {
-			if (!applyingHistory) lastText = String(edit.text);
-			updateControlState();
-		};
+		edit.onChanging = function () { updateControlState(); };
 		try {
 			edit.addEventListener("keydown", function (event) {
 				if (!event) return;
 				var key = String(event.keyName || event.keyIdentifier || "").toLowerCase();
-				if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+				if ((event.ctrlKey || event.metaKey) && !event.altKey &&
 					(key == "z" || key == "keyz" || key == "u+005a")) {
-					undoPromptText();
+					stepPromptHistory(event.shiftKey ? 1 : -1);
 					try { if (typeof event.preventDefault == "function") event.preventDefault(); } catch (_) { }
 					try { if (typeof event.stopPropagation == "function") event.stopPropagation(); } catch (_) { }
 					return;
 				}
-				if (!event.ctrlKey && !event.metaKey && !event.altKey &&
-					(key == "space" || key == " " || key == "u+0020")) rememberCheckpoint();
-			});
+			}, true);
 		} catch (_) { }
 		translate.onClick = function () {
 			if (!edit.text.length) return;
@@ -4915,47 +4964,14 @@ function UI() {
 				? String(presetList.selection.text)
 				: "";
 		}
-		function seedSavedHistory() {
-			if (!history.length && isObjectMap(cfg.promptUndo) && cfg.promptUndo.hasOwnProperty(context))
-				history.push(String(cfg.promptUndo[context]));
-			syncSavedHistory();
-		}
-		function pushHistory(value) {
-			value = String(value);
-			if (!history.length || history[history.length - 1] != value) history.push(value);
-			while (history.length > PROMPT_HISTORY_LIMIT) history.shift();
-			syncSavedHistory();
-		}
-		function syncSavedHistory() {
-			if (!isObjectMap(cfg.promptUndo)) cfg.promptUndo = cfg.data.promptUndo = {};
-			if (history.length) cfg.promptUndo[context] = String(history[history.length - 1]);
-			else delete cfg.promptUndo[context];
-		}
-		function rememberCheckpoint() {
-			var value = String(edit.text);
-			lastText = value;
-			pushHistory(value);
-		}
 		function setPromptText(value) {
 			value = String(value === undefined || value === null ? "" : value);
-			var current = String(edit.text);
-			lastText = current;
-			if (value == current) { updateControlState(); return; }
-			pushHistory(current);
-			applyingHistory = true;
-			try { edit.text = value; } finally { applyingHistory = false; }
-			lastText = value;
+			edit.text = value;
+			history.reset(value);
 			updateControlState();
 		}
-		function undoPromptText() {
-			lastText = String(edit.text);
-			var value = lastText;
-			while (history.length && value == lastText) value = String(history.pop());
-			if (value == lastText) { syncSavedHistory(); return; }
-			applyingHistory = true;
-			try { edit.text = value; } finally { applyingHistory = false; }
-			lastText = value;
-			syncSavedHistory();
+		function stepPromptHistory(direction) {
+			edit.text = history.step(String(edit.text), direction);
 			updateControlState();
 			try { edit.active = true; } catch (_) { }
 		}
@@ -6698,13 +6714,29 @@ function Config() {
 		if (!targetConfig) return;
 		targetConfig.promptUndo = targetConfig.data.promptUndo = cleanPromptUndo(self.promptUndo);
 	};
-	function cleanPromptUndo(value) {
-		var res = {};
-		if (!isObjectMap(value)) return res;
-		if (typeof value.positive == "string") res.positive = value.positive;
-		if (typeof value.negative == "string") res.negative = value.negative;
-		return res;
-	}
+	function cleanPromptUndo(value) { return cleanGenerationPromptHistory(value); }
+	this.getGenerationPromptHistory = function (context) {
+		var saved = cleanPromptUndo(self.promptUndo);
+		return (context == "negative" ? saved.negative : saved.positive).slice(0);
+	};
+	this.rememberGenerationPrompts = function (values) {
+		if (!isObjectMap(values)) return false;
+		var saved = cleanPromptUndo(self.promptUndo), changed = false,
+			contexts = ["positive", "negative"];
+		for (var i = 0; i < contexts.length; i++) {
+			var context = contexts[i], key = context + "_prompt";
+			if (!values.hasOwnProperty(key) || typeof values[key] != "string") continue;
+			var text = values[key], items = saved[context];
+			if (items.length && items[items.length - 1] == text) continue;
+			for (var j = items.length - 1; j >= 0; j--)
+				if (items[j] == text) items.splice(j, 1);
+			items.push(text);
+			while (items.length > PROMPT_HISTORY_LIMIT) items.shift();
+			changed = true;
+		}
+		self.promptUndo = self.data.promptUndo = saved;
+		return changed;
+	};
 	// Списки полей также используются при исключении данных из Action.
 	function copySettingsFields(source, target, fieldNames) {
 		if (!source || !target) return;
@@ -7230,6 +7262,7 @@ function Locale() {
 		presetDefault: ["по умолчанию", "default"], presetDelete: ["Удалить пресет", "Delete preset"], presetDeleteConfirmA: ["Удалить пресет «", "Delete preset ‘"],
 		presetDeleteConfirmB: ["»?", "’?"], presetNamePrompt: ["Укажите имя пресета", "Enter preset name"],
 		presetRestore: ["Восстановить значения пресета", "Restore preset values"], presetSave: ["Сохранить пресет", "Save preset"],
+		promptGenerationHistoryHelp: ["Последние 10 полных промптов, использованных при запуске генерации. Ctrl+Z — назад, Ctrl+Shift+Z — вперёд.", "Last 10 complete prompts used to start generation. Ctrl+Z: back; Ctrl+Shift+Z: forward."],
 		translate: ["Перевести", "Translate"], translatePromptHelp: ["Перевести текущий промпт на английский", "Translate the current prompt into English"],
 		progressTranslate: ["Перевод промпта", "Translating prompt"], errTranslate: ["Не удалось перевести промпт.", "Could not translate the prompt."],
 		primarySize: ["Поля width / height", "Width / height fields"], sizeControlMode: ["Управление размером", "Size control"], sizeModeAuto: ["Автоматически", "Automatic"],
