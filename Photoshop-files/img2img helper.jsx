@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.264",
+	VER = "0.265",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -4868,7 +4868,6 @@ function UI() {
 		translate.text = str.translate + " → EN";
 		translate.helpTip = str.translatePromptHelp;
 		edit.text = String(storedValue === undefined ? "" : storedValue);
-		edit.helpTip = str.promptGenerationHistoryHelp;
 		fillPresets(storedPresetName);
 		rememberSelectedPreset();
 		updateControlState();
@@ -7273,7 +7272,6 @@ function Locale() {
 		presetDefault: ["по умолчанию", "default"], presetDelete: ["Удалить пресет", "Delete preset"], presetDeleteConfirmA: ["Удалить пресет «", "Delete preset ‘"],
 		presetDeleteConfirmB: ["»?", "’?"], presetNamePrompt: ["Укажите имя пресета", "Enter preset name"],
 		presetRestore: ["Восстановить значения пресета", "Restore preset values"], presetSave: ["Сохранить пресет", "Save preset"],
-		promptGenerationHistoryHelp: ["Последние 10 полных промптов, использованных при запуске генерации. Ctrl+Z — назад, Ctrl+Shift+Z — вперёд.", "Last 10 complete prompts used to start generation. Ctrl+Z: back; Ctrl+Shift+Z: forward."],
 		translate: ["Перевести", "Translate"], translatePromptHelp: ["Перевести текущий промпт на английский", "Translate the current prompt into English"],
 		progressTranslate: ["Перевод промпта", "Translating prompt"], errTranslate: ["Не удалось перевести промпт.", "Could not translate the prompt."],
 		primarySize: ["Поля width / height", "Width / height fields"], sizeControlMode: ["Управление размером", "Size control"], sizeModeAuto: ["Автоматически", "Automatic"],
