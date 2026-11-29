@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.265",
+	VER = "0.266",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -241,6 +241,8 @@ function init() {
 		globalSettings.load();
 		settingsWarnings = settingsWarnings.concat(globalSettings.consumeLoadWarnings());
 		cfg.copySharedLibrariesFrom(globalSettings);
+		// History belongs to global settings, including recorded Action/DESC playback.
+		cfg.copyPromptUndoFrom(globalSettings);
 		cfg.copyPythonRuntimeSettingsFrom(globalSettings);
 		cfg.copyGlobalPreferencesFrom(globalSettings);
 	}
