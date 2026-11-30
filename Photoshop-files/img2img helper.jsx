@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.266",
+	VER = "0.268",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -3771,24 +3771,21 @@ function cleanGenerationPromptHistory(value) {
 // Перемещение не удаляет записи. Черновик занимает отдельную временную
 // позицию и никогда не попадает в постоянную историю без генерации.
 function PromptHistoryCursor(entries, current) {
-	var items = entries.slice(0), position = items.length, draft = "", lastValue = "", hasDraft = true;
+	var items = entries.slice(0), position = items.length, draft = "", lastValue = "";
 	this.reset = function (value) {
+		// Загруженный из Action/DESC промпт — текущий черновик. Совпадение
+		// со старой записью не должно скрывать новые записи от Ctrl+Z.
 		draft = lastValue = String(value);
 		position = items.length;
-		hasDraft = true;
-		for (var i = items.length - 1; i >= 0; i--)
-			if (items[i] == lastValue) { position = i; hasDraft = false; break; }
 	};
 	this.step = function (value, direction) {
 		value = String(value);
 		if (value != lastValue) {
 			// Любое редактирование создаёт новый черновик, сохраняя весь список.
-			draft = lastValue = value;
-			position = items.length;
-			hasDraft = true;
+			this.reset(value);
 		}
 		var next = position + (direction > 0 ? 1 : -1),
-			lastPosition = hasDraft ? items.length : items.length - 1;
+			lastPosition = items.length;
 		while (next >= 0 && next <= lastPosition) {
 			var candidate = next == items.length ? draft : String(items[next]);
 			position = next;
@@ -3798,6 +3795,26 @@ function PromptHistoryCursor(entries, current) {
 		return value;
 	};
 	this.reset(current);
+}
+
+// ScriptUI may report a localized key name or only a W3C key identifier.
+// Read modifier state at keydown time; the startup keyboard snapshot is stale.
+function promptHistoryShortcutDirection(event, keyboard) {
+	if (!event) return 0;
+	keyboard = keyboard || {};
+	function modifier(name) {
+		return typeof event[name] == "boolean" ? event[name] : !!keyboard[name];
+	}
+	if (!(modifier("ctrlKey") || modifier("metaKey")) || modifier("altKey")) return 0;
+	var names = [event.keyName, event.keyIdentifier];
+	if (!names[0] && !names[1]) names.push(keyboard.keyName);
+	for (var i = 0; i < names.length; i++) {
+		var key = String(names[i] || "").toLowerCase();
+		if (key == "z" || key == "keyz" || key == "u+005a" || key == "u+007a" ||
+			key == "\u044f" || key == "u+042f" || key == "u+044f" || key == "\u001a")
+			return modifier("shiftKey") ? 1 : -1;
+	}
+	return 0;
 }
 
 function UI() {
@@ -4912,17 +4929,17 @@ function UI() {
 		};
 		edit.onChanging = function () { updateControlState(); };
 		try {
+			// This listener belongs to the EditText target, not a capturing ancestor.
 			edit.addEventListener("keydown", function (event) {
-				if (!event) return;
-				var key = String(event.keyName || event.keyIdentifier || "").toLowerCase();
-				if ((event.ctrlKey || event.metaKey) && !event.altKey &&
-					(key == "z" || key == "keyz" || key == "u+005a")) {
-					stepPromptHistory(event.shiftKey ? 1 : -1);
-					try { if (typeof event.preventDefault == "function") event.preventDefault(); } catch (_) { }
-					try { if (typeof event.stopPropagation == "function") event.stopPropagation(); } catch (_) { }
-					return;
-				}
-			}, true);
+				var currentKeyboard = null;
+				try { currentKeyboard = ScriptUI.environment.keyboardState; } catch (_) { }
+				var direction = promptHistoryShortcutDirection(event, currentKeyboard);
+				if (!direction) return;
+				// Cancel native EditText undo before replacing the complete prompt.
+				try { if (typeof event.preventDefault == "function") event.preventDefault(); } catch (_) { }
+				try { if (typeof event.stopPropagation == "function") event.stopPropagation(); } catch (_) { }
+				stepPromptHistory(direction);
+			}, false);
 		} catch (_) { }
 		translate.onClick = function () {
 			if (!edit.text.length) return;
