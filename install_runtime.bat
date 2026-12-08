@@ -2,15 +2,18 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=4"
-set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\SharedRuntime"
-set "UV_DIR=%RUNTIME%\uv"
-set "UV_STAGE=%RUNTIME%\uv.new"
-set "UV=%UV_DIR%\uv.exe"
-set "PYTHON_DIR=%RUNTIME%\python"
+set "INSTALLER_VERSION=5"
+set "SCRIPT_VERSION=0.269"
+set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\Img2imgHelperRuntime"
 set "VENV=%RUNTIME%\venv"
-set "CACHE=%RUNTIME%\cache"
+set "UV_DIR=%VENV%\uv"
+set "UV_STAGE=%VENV%\uv.new"
+set "UV=%UV_DIR%\uv.exe"
+set "PYTHON_DIR=%VENV%\python"
+set "CACHE=%VENV%\install-cache"
 set "PY=%VENV%\Scripts\python.exe"
+set "PAYLOAD=%~dp0runtime-files"
+if not exist "%PAYLOAD%\img2img-api.pyw" set "PAYLOAD=%~dp0"
 
 set "PY_VERSION=3.11.16"
 set "UV_VERSION=0.12.19"
@@ -21,10 +24,10 @@ set "UV_SHA256=6dbb02d79e419522f1c500f0adb1cddcff0cda7d59b0d66ea7f5e3b4a1b2f5f0"
 set "UV_URL=https://releases.astral.sh/github/uv/releases/download/%UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
 set "UV_URL2=https://github.com/astral-sh/uv/releases/download/%UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
 
-set "DOWNLOAD_DIR=%RUNTIME%\downloads"
+set "DOWNLOAD_DIR=%VENV%\tmp\install"
 set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
-set "LAUNCHER_TMP=%RUNTIME%\launcher.vbs.new"
-set "VERSION_TMP=%RUNTIME%\runtime_version.txt.new"
+set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
+set "VERSION_TMP=%VENV%\runtime_version.txt.new"
 
 set "CURL=%SystemRoot%\System32\curl.exe"
 if not exist "%CURL%" set "CURL=curl.exe"
@@ -40,9 +43,9 @@ set "UV_NO_MODIFY_PATH=1"
 set "UV_PYTHON_INSTALL_BIN=0"
 
 echo ==============================================
-echo JazzyScripts - shared Python runtime
+echo Img2img helper - private Python runtime
 echo Installer revision: %INSTALLER_VERSION%
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo CPython: %PY_VERSION% x64 via uv
 echo ==============================================
 echo.
@@ -74,8 +77,16 @@ if errorlevel 1 (
     goto :failed
 )
 set "LOCK_HELD=1"
+call :check_server_not_running
+if errorlevel 1 goto :failed
+if not exist "%VENV%" mkdir "%VENV%" >nul 2>&1
 if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%" >nul 2>&1
 if not exist "%DOWNLOAD_DIR%" mkdir "%DOWNLOAD_DIR%" >nul 2>&1
+if not exist "%DOWNLOAD_DIR%" goto :failed
+set "TEMP=%DOWNLOAD_DIR%"
+set "TMP=%DOWNLOAD_DIR%"
+if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
+if exist "%VENV%\runtime_version.txt" goto :failed
 
 call :ensure_uv
 if errorlevel 1 goto :failed
@@ -83,13 +94,17 @@ call :ensure_python
 if errorlevel 1 goto :failed
 call :ensure_packages
 if errorlevel 1 goto :failed
+call :check_server_not_running
+if errorlevel 1 goto :failed
+"%PY%" "%PAYLOAD%\install_runtime_files.py" "%PAYLOAD%" "%VENV%" "%~f0"
+if errorlevel 1 goto :failed
 call :create_launcher
 if errorlevel 1 goto :failed
 call :self_test
 if errorlevel 1 goto :failed
 
-> "%VERSION_TMP%" echo %INSTALLER_VERSION%
-move /y "%VERSION_TMP%" "%RUNTIME%\runtime_version.txt" >nul 2>&1
+> "%VERSION_TMP%" echo %SCRIPT_VERSION%
+move /y "%VERSION_TMP%" "%VENV%\runtime_version.txt" >nul 2>&1
 if errorlevel 1 goto :failed
 call :cleanup
 
@@ -97,10 +112,11 @@ echo.
 echo ==============================================
 echo Installation complete.
 echo ==============================================
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo.
-echo Shared runtime is ready. Install the Photoshop files from each script package.
-echo Runtime for img2img helper, Remote API img2img helper and Spell checker.
+echo Copy only "Photoshop-files\img2img helper.jsx" into the Photoshop Presets\Scripts folder.
+echo Forge schemas: %VENV%\forge-schemas
+echo Then restart Photoshop.
 echo.
 pause
 exit /b 0
@@ -129,6 +145,9 @@ if errorlevel 1 (
     echo [ERROR] tar.exe was not found. Modern Windows 10/11 includes it.
     exit /b 1
 )
+if not exist "%PAYLOAD%\img2img-api.pyw" exit /b 1
+if not exist "%PAYLOAD%\install_runtime_files.py" exit /b 1
+if not exist "%PAYLOAD%\forge-schemas\forge_model_hints.json" exit /b 1
 exit /b 0
 
 :ensure_uv
@@ -185,44 +204,33 @@ if not exist "%UV%" (
 exit /b 0
 
 :ensure_python
-set "RECREATE_VENV=0"
-if exist "%PY%" (
-    "%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
-    if errorlevel 1 set "RECREATE_VENV=1"
-)
-if "%RECREATE_VENV%"=="1" (
-    echo [ERROR] Existing venv is incompatible. Stop shared Python servers,
-    echo rename SharedRuntime\venv, then run this installer again.
-    exit /b 1
-)
-if not exist "%PY%" if exist "%VENV%" (
-    echo [ERROR] An incomplete venv exists. Rename SharedRuntime\venv and retry.
-    exit /b 1
-)
-
-if not exist "%PY%" (
-    echo.
-    echo Installing private CPython %PY_VERSION%...
-    "%UV%" python install %PY_VERSION% --managed-python --no-bin
-    if errorlevel 1 (
-        echo [ERROR] uv could not install CPython %PY_VERSION%.
-        exit /b 1
-    )
-
-    echo.
-    echo Creating isolated virtual environment...
-    "%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python
-    if errorlevel 1 (
-        echo [ERROR] Failed to create the private virtual environment.
-        exit /b 1
+if exist "%PY%" if exist "%VENV%\Scripts\pythonw.exe" (
+    "%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
+    if not errorlevel 1 (
+        echo Existing private Python and venv OK.
+        exit /b 0
     )
 )
+echo.
+echo Ensuring private CPython %PY_VERSION% inside venv...
+"%UV%" python install %PY_VERSION% --managed-python --no-bin
+if errorlevel 1 (
+    echo [ERROR] uv could not install CPython %PY_VERSION%.
+    exit /b 1
+)
 
+rem Preserve presets, settings, code, models and packages on repeated installs.
+rem The managed base Python is also inside venv; never clear this directory.
+"%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python --allow-existing
+if errorlevel 1 (
+    echo [ERROR] Failed to create or refresh the private virtual environment.
+    exit /b 1
+)
 if not exist "%PY%" (
     echo [ERROR] Private Python was not created: "%PY%".
     exit /b 1
 )
-"%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
+"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
 if errorlevel 1 (
     echo [ERROR] Private Python validation failed.
     exit /b 1
@@ -230,13 +238,12 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-for %%P in (6380 6390 6410) do (
-    "%PY%" -c "import socket; s=socket.socket(); s.settimeout(0.25); r=s.connect_ex(('127.0.0.1',%%P)); s.close(); raise SystemExit(0 if r==0 else 1)" >nul 2>&1
-    if not errorlevel 1 (
-        echo [ERROR] TCP port %%P is in use. A script server may still be running.
-        echo Wait for the server to stop, then run this installer again.
-        exit /b 1
-    )
+rem Never shut down a running generation or another script's server.
+powershell.exe -NoProfile -Command "$f=Join-Path $env:VENV 'server.lock'; $h=$null; try { if (Test-Path -LiteralPath $f) { $h=[IO.File]::Open($f,'Open','ReadWrite','ReadWrite'); $h.Lock(0,1); $h.Unlock(0,1) } } catch { exit 1 } finally { if ($h) { $h.Dispose() } }; foreach ($p in 6380,6381) { $s=New-Object Net.Sockets.TcpClient; try { $t=$s.ConnectAsync('127.0.0.1',$p); if ($t.Wait(300) -and $s.Connected) { exit 1 } } catch {} finally { $s.Dispose() } }; exit 0"
+if errorlevel 1 (
+    echo [ERROR] Img2img helper ports are in use, or the port check failed.
+    echo Finish any running operation and close the Python server before retrying.
+    exit /b 1
 )
 exit /b 0
 
@@ -295,15 +302,14 @@ exit /b 0
 
 :create_launcher
 echo.
-echo Creating shared runtime launcher...
+echo Creating private runtime launcher...
 > "%LAUNCHER_TMP%" echo Option Explicit
 >>"%LAUNCHER_TMP%" echo Dim sh, fso, root, py, server, cmd
 >>"%LAUNCHER_TMP%" echo Set sh = CreateObject^("WScript.Shell"^)
 >>"%LAUNCHER_TMP%" echo Set fso = CreateObject^("Scripting.FileSystemObject"^)
->>"%LAUNCHER_TMP%" echo root = sh.ExpandEnvironmentStrings^("%%LOCALAPPDATA%%"^) ^& "\JazzyScripts\SharedRuntime"
->>"%LAUNCHER_TMP%" echo py = root ^& "\venv\Scripts\pythonw.exe"
->>"%LAUNCHER_TMP%" echo server = sh.Environment^("PROCESS"^)^("JAZZYSCRIPTS_SERVER"^)
->>"%LAUNCHER_TMP%" echo If Len^(server^) = 0 Then WScript.Quit 2
+>>"%LAUNCHER_TMP%" echo root = fso.GetParentFolderName^(WScript.ScriptFullName^)
+>>"%LAUNCHER_TMP%" echo py = root ^& "\Scripts\pythonw.exe"
+>>"%LAUNCHER_TMP%" echo server = root ^& "\img2img-api.pyw"
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists^(py^) Then WScript.Quit 3
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists^(server^) Then WScript.Quit 4
 >>"%LAUNCHER_TMP%" echo sh.CurrentDirectory = fso.GetParentFolderName^(server^)
@@ -318,9 +324,9 @@ echo Creating shared runtime launcher...
 >>"%LAUNCHER_TMP%" echo If Err.Number ^<^> 0 Then WScript.Quit 5
 >>"%LAUNCHER_TMP%" echo WScript.Quit 0
 if not exist "%LAUNCHER_TMP%" exit /b 1
-move /y "%LAUNCHER_TMP%" "%RUNTIME%\launcher.vbs" >nul 2>&1
+move /y "%LAUNCHER_TMP%" "%VENV%\launcher.vbs" >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Cannot create the shared launcher.
+    echo [ERROR] Cannot create the private launcher.
     exit /b 1
 )
 exit /b 0
@@ -328,7 +334,11 @@ exit /b 0
 :self_test
 echo.
 echo Running runtime self-test...
-"%PY%" -c "import sys,struct; assert sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8; import importlib.metadata as m; expected={'Pillow': '11.1.0', 'requests': '2.32.3', 'websocket-client': '1.8.0', 'pymorphy3': '2.0.3'}; assert all(m.version(k)==v for k,v in expected.items()); import PIL.Image,requests,websocket,pymorphy3; assert callable(websocket.create_connection); assert pymorphy3.MorphAnalyzer().parse('test'); print('OK - Python and all shared dependencies')"
+if not exist "%VENV%\Scripts\pythonw.exe" exit /b 1
+if not exist "%VENV%\launcher.vbs" exit /b 1
+"%PY%" "%VENV%\install_runtime_files.py" --self-test "%VENV%"
+if errorlevel 1 exit /b 1
+"%PY%" -c "import sys,struct; assert sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8; import importlib.metadata as m; expected={'Pillow': '11.1.0', 'requests': '2.32.3', 'websocket-client': '1.8.0', 'pymorphy3': '2.0.3'}; assert all(m.version(k)==v for k,v in expected.items()); import PIL.Image,requests,websocket,pymorphy3; assert callable(websocket.create_connection); assert pymorphy3.MorphAnalyzer().parse('test'); print('OK - Python and all private dependencies')"
 if errorlevel 1 (
     echo [ERROR] Runtime self-test failed.
     exit /b 1
@@ -392,7 +402,7 @@ endlocal & exit /b 1
 if not "%LOCK_HELD%"=="1" exit /b 0
 if exist "%CACHE%" rmdir /s /q "%CACHE%" >nul 2>&1
 if exist "%UV_STAGE%" rmdir /s /q "%UV_STAGE%" >nul 2>&1
-if exist "%UV_ZIP_TMP%" del /f /q "%UV_ZIP_TMP%" >nul 2>&1
+if exist "%DOWNLOAD_DIR%" rmdir /s /q "%DOWNLOAD_DIR%" >nul 2>&1
 if exist "%LAUNCHER_TMP%" del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 if exist "%VERSION_TMP%" del /f /q "%VERSION_TMP%" >nul 2>&1
 if exist "%LOCK%" rmdir "%LOCK%" >nul 2>&1

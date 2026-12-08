@@ -1,7 +1,7 @@
 ﻿__pycache__/
 workflow schemas/
-forge-schemas/*.py
-forge-schemas/*.bat
+runtime-files/forge-schemas/*.py
+runtime-files/forge-schemas/*.bat
 README.txt
 *.zip
 versions/

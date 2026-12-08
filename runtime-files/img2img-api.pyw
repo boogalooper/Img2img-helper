@@ -47,8 +47,8 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.241"
-API_BUILD_ID = "0.264-audit"
+VERSION = "0.242"
+API_BUILD_ID = "0.269-runtime"
 
 # Общая идентичность приложения и служебных путей.
 APP = {
@@ -62,12 +62,7 @@ APP = {
 }
 APP_NAME = APP["name"]
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_FORGE_SCHEMA_DIRS = (
-    SCRIPT_DIR / APP["schema_folder"],
-    SCRIPT_DIR / "lib" / APP["schema_folder"],
-    SCRIPT_DIR,
-    SCRIPT_DIR / "lib",
-)
+FORGE_SCHEMA_DIR = SCRIPT_DIR / APP["schema_folder"]
 FORGE_SCHEMA_KIND = "photoshop-helper-forge-schema"
 FORGE_SCHEMA_VERSION = 1
 FORGE_MODEL_HINTS_FILENAME = "forge_model_hints.json"
@@ -96,7 +91,6 @@ COMFY_PROMPT_SUBMIT_TIMEOUT_SECONDS = 60
 CANCEL_SUBMISSION_GRACE_SECONDS = 2
 CANCEL_WORKER_WAIT_SECONDS = 75
 FORGE_OPTIONS_TIMEOUT_SECONDS = 5 * 60
-DEPENDENCY_INSTALL_TIMEOUT_SECONDS = 10 * 60
 
 # После запуска prompt история опрашивается чаще.
 HISTORY_PREPARE_POLL_INTERVAL = 0.35
@@ -334,107 +328,20 @@ def generation_timeout_seconds(value: Any = None, default: int = DEFAULT_GENERAT
     )
 
 
-def _subprocess_options() -> Dict[str, Any]:
-    options: Dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if creation_flags:
-        options["creationflags"] = creation_flags
-    return options
-
-
-def _run_python_module(arguments: Sequence[str], timeout: int = 10 * 60) -> bool:
-    command = [sys.executable, "-m"] + list(arguments)
-    LOGGER.info("Starting Python command: %s", " ".join(command))
-    try:
-        completed = subprocess.run(command, timeout=timeout, **_subprocess_options())
-    except Exception:
-        log_exception("Could not start the Python command")
-        return False
-    output = str(completed.stdout or "").strip()
-    if output:
-        LOGGER.info("Python command output\n%s", output[-12000:])
-    return completed.returncode == 0
-
-
 def ensure_python_module(
     import_name: str,
     package_name: str = "",
     *,
     publish_startup_status: bool = True,
 ) -> Any:
-    """Импортирует модуль и при необходимости устанавливает его через pip."""
-
+    """Use only dependencies installed by install_runtime.bat."""
     try:
         return importlib.import_module(import_name)
-    except ImportError:
-        pass
-
-    package = package_name or import_name
-    shared_venv = _local_appdata() / "JazzyScripts" / "SharedRuntime" / "venv"
-    if os.path.normcase(str(Path(sys.prefix).resolve())) == os.path.normcase(str(shared_venv.resolve())):
-        # Match install_runtime.bat, without forcing its Python 3.11 package
-        # versions on a newer system Python that may require newer wheels.
-        package = {"Pillow": "Pillow==11.1.0", "websocket-client": "websocket-client==1.8.0"}.get(package, package)
-    LOGGER.info("Module %s was not found; starting automatic installation of %s", import_name, package)
-    # Состояние installing публикуется только после реального ImportError.
-    # Обычный запуск с уже установленным модулем не показывает этот этап JSX.
-    if publish_startup_status:
-        write_startup_status("installing", package)
-
-    install_deadline = time.monotonic() + DEPENDENCY_INSTALL_TIMEOUT_SECONDS
-
-    def install_timeout(cap: float) -> float:
-        remaining = install_deadline - time.monotonic()
-        if remaining <= 0:
-            raise UserVisibleError(
-                f"Timed out while installing Python module {package}. Details: {LOG_FILE}"
-            )
-        return min(float(cap), max(1.0, remaining))
-
-    if not _run_python_module(["pip", "--version"], timeout=install_timeout(60)):
-        LOGGER.info("pip is unavailable; running ensurepip")
-        if not _run_python_module(
-            ["ensurepip", "--upgrade"], timeout=install_timeout(5 * 60)
-        ):
-            raise UserVisibleError(
-                f"Could not prepare pip to install module {package}. "
-                f"Details: {LOG_FILE}"
-            )
-
-    installed = _run_python_module(
-        ["pip", "install", "--disable-pip-version-check", package],
-        timeout=install_timeout(DEPENDENCY_INSTALL_TIMEOUT_SECONDS),
-    )
-    if not installed and sys.prefix == sys.base_prefix:
-        LOGGER.info("Regular installation failed; retrying with --user")
-        installed = _run_python_module(
-            ["pip", "install", "--user", "--disable-pip-version-check", package],
-            timeout=install_timeout(DEPENDENCY_INSTALL_TIMEOUT_SECONDS),
-        )
-    if not installed:
-        raise UserVisibleError(
-            f"Could not automatically install Python module {package}. "
-            f"Check the internet connection and log: {LOG_FILE}"
-        )
-
-    importlib.invalidate_caches()
-    try:
-        module = importlib.import_module(import_name)
     except ImportError as exc:
         raise UserVisibleError(
-            f"Module {package} was installed, but Python could not import it. "
-            f"Restart {APP_NAME}. Log: {LOG_FILE}"
+            f"Python module {package_name or import_name} is unavailable. "
+            f"Run install_runtime.bat. Details: {LOG_FILE}"
         ) from exc
-    LOGGER.info("Module %s was installed and loaded successfully", package)
-    if publish_startup_status:
-        write_startup_status("starting", "Preparing required Python modules")
-    return module
 
 
 PIL_IMAGE_MODULE: Any = None
@@ -447,8 +354,7 @@ def prepare_required_modules() -> None:
     """Prepare third-party modules required by every helper backend.
 
     The local API socket is already open while this function runs. JSX polls
-    the lightweight ping command and receives installing only after a real
-    ImportError. Other API commands remain gated until the state becomes ready.
+    the lightweight ping command. Other API commands remain gated until ready.
     """
 
     global PIL_IMAGE_MODULE, PIL_IMAGE_OPS_MODULE
@@ -472,11 +378,11 @@ def prepare_optional_modules() -> None:
 
     global WEBSOCKET_MODULE
 
-    # The lightweight socket remains responsive to startup ping during pip.
+    # The lightweight socket remains responsive during module imports.
     OPTIONAL_MODULES_ACTIVE.set()
     try:
         # WebSocket улучшает только определение момента начала sampling. Если его
-        # установить не удалось, генерация сохраняет полностью рабочий HTTP-путь.
+        # загрузить не удалось, генерация сохраняет полностью рабочий HTTP-путь.
         try:
             WEBSOCKET_MODULE = ensure_python_module(
                 "websocket",
@@ -5106,37 +5012,14 @@ def _schema_deep_merge(base: Any, override: Any) -> Any:
     return copy.deepcopy(override)
 
 
-def _folder_contains_forge_schema(folder: Path) -> bool:
-    if not folder.is_dir():
-        return False
-    for path in folder.glob("*.json"):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(raw, dict) and raw.get("kind") == FORGE_SCHEMA_KIND and raw.get("backend") == "forge":
-            return True
-    return False
-
-
 def resolve_forge_schema_dir(schema_folder: Any = "") -> Path:
-    raw = str(schema_folder or "").strip()
-    if raw:
-        folder = Path(raw).expanduser()
-        if not folder.is_dir():
-            raise UserVisibleError(
-                f"Forge schema folder does not exist: {folder}",
-                "forge_schema_folder_missing",
-                [folder],
-            )
-        return folder.resolve()
-    for folder in DEFAULT_FORGE_SCHEMA_DIRS:
-        if _folder_contains_forge_schema(folder):
-            return folder.resolve()
-    raise UserVisibleError(
-        "Forge schema folder was not found. Select it in the script settings.",
-        "forge_schema_folder_not_selected",
-    )
+    folder = FORGE_SCHEMA_DIR.resolve()
+    if not folder.is_dir():
+        raise UserVisibleError(
+            f"Forge schema folder does not exist: {folder}",
+            "forge_schema_folder_missing", [folder],
+        )
+    return folder
 
 
 def _normalize_forge_model_hint_text(value: Any) -> str:
@@ -10057,6 +9940,14 @@ def handle_command(command: Dict[str, Any]) -> None:
             ), request_id)
             return
 
+        if command_type == "forge_schema_import":
+            from install_runtime_files import import_schemas
+            source = str(message.get("source") or "").strip()
+            if not source:
+                raise UserVisibleError("No Forge schema import folder selected.")
+            answer(import_schemas(Path(source), SCRIPT_DIR, bool(message.get("allow_invalid"))), request_id)
+            return
+
         if command_type == "forge_schema_list":
             items, schema_dir, invalid_schemas = list_forge_schemas(message.get("schema_folder"))
             answer({
@@ -10480,10 +10371,38 @@ def start_local_server() -> None:
         LOGGER.info("%s stopped", APP_NAME)
 
 
+def run_private_server() -> None:
+    # Keep one process per runtime. The installer checks the same byte lock
+    # before modifying Python, even while the server is starting or stopping.
+    lock_path = SCRIPT_DIR / "server.lock"
+    with lock_path.open("a+b") as lock:
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        if (SCRIPT_DIR.parent / "install.lock").exists():
+            write_startup_status("error", "Runtime installation is in progress. Try again after it completes.")
+            return
+        write_startup_status("starting", "Starting Python API")
+        try:
+            start_local_server()
+        except Exception as exc:
+            log_exception("Critical startup error")
+            write_startup_status("error", str(exc) or exc.__class__.__name__)
+
+
 if __name__ == "__main__":
-    write_startup_status("starting", "Starting Python API")
-    try:
-        start_local_server()
-    except Exception as exc:
-        log_exception("Critical startup error")
-        write_startup_status("error", str(exc) or exc.__class__.__name__)
+    run_private_server()

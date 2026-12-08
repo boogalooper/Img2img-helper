@@ -32,7 +32,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.268",
+	VER = "0.269",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -40,7 +40,7 @@ var APP = {
 	API_PORT_SEND = 6380,
 	API_PORT_LISTEN = 6381,
 	API_PROTOCOL = 3,
-	API_BUILD_ID = "0.264-audit",
+	API_BUILD_ID = "0.269-runtime",
 	// Пользовательские runtime-таймауты имеют те же default/границы в JSX и Python.
 	GENERATION_TIMEOUT_DEFAULT = 20 * 60,
 	GENERATION_TIMEOUT_MIN = 30,
@@ -50,8 +50,7 @@ var APP = {
 	BACKEND_MONITOR_INTERVAL_DEFAULT = 5,
 	BACKEND_MONITOR_INTERVAL_MIN = 2,
 	BACKEND_MONITOR_INTERVAL_MAX = 300,
-	// Обычный запуск ждём до двух минут. Python ограничивает саму установку
-	// зависимостей десятью минутами; JSX оставляет минуту на публикацию ошибки/ready.
+	// Обычный запуск ждём до двух минут. Дополнительный таймаут сохранён для совместимости протокола.
 	START_TIMEOUT = 2 * 60 * 1000,
 	INSTALL_TIMEOUT = 11 * 60 * 1000,
 	SHORT_TIMEOUT = 8000,
@@ -278,6 +277,7 @@ function init() {
 			startupProgress.show();
 		}
 		api.initialize(startupProgress, apiRunning);
+		migrateForgeSchemas(startupProgress);
 		if (startupProgress) startupProgress.setStage(str.progressHandshake, 22);
 		// Обычное открытие UI использует снимок фонового BackendMonitor и не
 		// блокируется на сетевом probe. Silent mode и Action по-прежнему
@@ -1088,7 +1088,11 @@ function mainDialog(selection, initial, responseSeconds) {
 		try {
 			previousFolder = Folder.current;
 			if (sourceFile.parent && sourceFile.parent.exists) Folder.current = sourceFile.parent;
-			target = File.saveDialog(operations.savePrompt, "JSON:*.json");
+			if (operations.runtimeSaveFolder) {
+				var saveFolder = operations.runtimeSaveFolder();
+				Folder.current = saveFolder;
+				target = new File(saveFolder.fsName + "/" + sourceFile.name).saveDlg(operations.savePrompt, "JSON:*.json");
+			} else target = File.saveDialog(operations.savePrompt, "JSON:*.json");
 		} finally {
 			try { if (previousFolder) Folder.current = previousFolder; } catch (_) { }
 		}
@@ -1211,7 +1215,8 @@ function mainDialog(selection, initial, responseSeconds) {
 			rebuildConfirm: str.rebuildForgeSchemaConfirm,
 			savePrompt: str.saveForgeSchemaAsPrompt,
 			sourceRelativePath: function () { return state.schema ? state.schema.relative_path || "" : ""; },
-			rootFolder: function () { return cfg.forgeSchemasFolder || backend.defaultForgeFolder(); },
+			rootFolder: function () { return backend.defaultForgeFolder(); },
+			runtimeSaveFolder: forgeRuntimeFolder,
 			profileId: function () { return forgeSchemaId(state.schema); },
 			resetProfile: function (schemaId) { cfg.resetForgeProfile(schemaId); },
 			select: function (schemaId) {
@@ -1939,8 +1944,8 @@ function showGlobalSettings(connectionRecovery) {
 				labelWidth: 105, controlWidth: 240, button: { text: "...", width: 25, height: 25 }
 			},
 			{
-				id: "forgeSchemasFolder", label: str.forgeSchemaFolder, value: temp.forgeSchemasFolder || backend.defaultForgeFolder(), readOnly: true,
-				labelWidth: 105, controlWidth: 240, button: { text: "...", width: 25, height: 25 }
+				id: "forgeSchemasFolder", label: str.forgeSchemaFolder, value: backend.defaultForgeFolder(), readOnly: true,
+				labelWidth: 105, controlWidth: 240, button: { text: "...", helpTip: str.openForgeSchemaFolder, width: 25, height: 25 }
 			}
 		], ui.settingsControlWidth),
 		statusValue = connectionRows.status.control,
@@ -1957,7 +1962,7 @@ function showGlobalSettings(connectionRecovery) {
 		forgeFolderEdit = connectionRows.forgeSchemasFolder.control,
 		forgeBrowse = connectionRows.forgeSchemasFolder.button;
 	browse.onClick = function () { var folder = Folder.selectDialog(str.selectWorkflowFolder); if (folder) folderEdit.text = folder.fsName; };
-	forgeBrowse.onClick = function () { var folder = Folder.selectDialog(str.selectForgeSchemaFolder); if (folder) forgeFolderEdit.text = folder.fsName; };
+	forgeBrowse.onClick = function () { forgeRuntimeFolder().execute(); };
 	var pythonIdleSeconds = parseInt(temp.pythonIdleTimeout, 10);
 	if (isNaN(pythonIdleSeconds)) pythonIdleSeconds = PYTHON_IDLE_TIMEOUT_DEFAULT;
 	var pythonRows = ui.addFormRows(connection, [
@@ -2185,8 +2190,7 @@ function showGlobalSettings(connectionRecovery) {
 	}
 	var accepted = false;
 	ui.addAcceptRow(w, str.saveChanges, function () {
-		var folderChanged = temp.workflowsFolder != folderEdit.text,
-			forgeFolderChanged = temp.forgeSchemasFolder != forgeFolderEdit.text;
+		var folderChanged = temp.workflowsFolder != folderEdit.text;
 		temp.backendHost = String(hostEdit.text || "").replace(/^\s+|\s+$/g, "") || "127.0.0.1";
 		temp.comfyPort = clamp(parseInt(comfyPortEdit.text, 10) || 8188, 1, 65535);
 		temp.forgePort = clamp(parseInt(forgePortEdit.text, 10) || 7860, 1, 65535);
@@ -2206,7 +2210,6 @@ function showGlobalSettings(connectionRecovery) {
 		if (isNaN(monitorSeconds)) monitorSeconds = BACKEND_MONITOR_INTERVAL_DEFAULT;
 		temp.backendMonitorInterval = clamp(monitorSeconds, BACKEND_MONITOR_INTERVAL_MIN, BACKEND_MONITOR_INTERVAL_MAX);
 		if (folderChanged) { temp.workflowCatalog = []; temp.selectedWorkflow = ""; }
-		if (forgeFolderChanged) { temp.forgeCatalog = []; temp.selectedForgePreset = ""; }
         if (translator.enabled && translator.selection && translator.selection.serverId != translatorOriginal) {
             try { api.translationSettings(translator.selection.serverId); }
             catch (translatorError) { messages.error(translatorError); return; }
@@ -3059,53 +3062,13 @@ function BackendRuntime() {
 	function comfyFolderReady() {
 		return !!cfg.workflowsFolder && (new Folder(cfg.workflowsFolder)).exists;
 	}
-	function folderContainsForgeSchema(path) {
-		if (!path) return false;
-		var folder = new Folder(path);
-		if (!folder.exists) return false;
-		var files;
-		try { files = folder.getFiles("*.json"); } catch (_) { return false; }
-		for (var i = 0; i < files.length; i++) {
-			if (!(files[i] instanceof File)) continue;
-			var opened = false;
-			try {
-				files[i].encoding = "UTF-8";
-				opened = files[i].open("r");
-				if (!opened) continue;
-				var source = files[i].read(4096);
-				files[i].close(); opened = false;
-				if (source.indexOf("photoshop-helper-forge-schema") >= 0 && source.indexOf('"backend"') >= 0 && source.indexOf('"forge"') >= 0) return true;
-			} catch (_) {
-				if (opened) try { files[i].close(); } catch (_) { }
-			}
-		}
-		return false;
-	}
 	function defaultForgeFolder() {
-		var scriptFolder = (new File($.fileName)).parent,
-			candidates = [
-				new Folder(scriptFolder + "/forge-schemas"),
-				new Folder(scriptFolder + "/lib/forge-schemas"),
-				scriptFolder,
-				new Folder(scriptFolder + "/lib")
-			];
-		for (var i = 0; i < candidates.length; i++)
-			if (folderContainsForgeSchema(candidates[i].fsName)) return candidates[i].fsName;
-		return "";
+		return forgeRuntimeFolder().fsName;
 	}
 	function ensureForgeFolder(promptUser) {
-		var folderPath = cfg.forgeSchemasFolder || "",
-			configuredFolder = folderPath ? new Folder(folderPath) : null;
-		// Существующая выбранная папка передаётся Python даже тогда, когда в
-		// ней нет ни одной корректной схемы. Иначе повреждённые JSON не доходят
-		// до валидатора и пользователь видит только исчезнувший список.
-		if (!configuredFolder || !configuredFolder.exists) folderPath = defaultForgeFolder();
-		if (!folderPath && promptUser) {
-			var sel = Folder.selectDialog(str.selectForgeSchemaFolder);
-			if (sel) folderPath = sel.fsName;
-		}
-		if (!folderPath) return false;
-		cfg.forgeSchemasFolder = cfg.data.forgeSchemasFolder = folderPath;
+		var folder = forgeRuntimeFolder();
+		if (!folder.exists) return false;
+		cfg.forgeSchemasFolder = cfg.data.forgeSchemasFolder = folder.fsName;
 		return true;
 	}
 	function refreshWorkflows(progress) {
@@ -5631,9 +5594,9 @@ function BridgeApi() {
 	var self = this;
 	this.isRunning = function () { return checkConnection(API_HOST, API_PORT_SEND); };
 	this.initialize = function (progress, knownRunning) {
+		var pythonFile = installedPythonModule();
 		// init() уже делает TCP-check, чтобы решить, показывать ли progress. Не
-		// повторяем его на обычном тёплом запуске и не ищем Python-файл, пока
-		// действительно не понадобится запуск нового процесса.
+		// повторяем его на обычном тёплом запуске.
 		var deadline = (new Date()).getTime() + START_TIMEOUT,
 			running = knownRunning === undefined ? self.isRunning() : !!knownRunning,
 			runningInfo = null;
@@ -5663,8 +5626,6 @@ function BridgeApi() {
 				}
 			}
 		}
-		var pythonFile = findPythonModule();
-		if (!pythonFile) throw new Error(str.errPythonMissingA + API_FILE + str.errPythonMissingB);
 		if (progress) progress.setStage(str.progressStartPython, 3);
 		clearStartupStatus();
 		var launchStartedAt = (new Date()).getTime();
@@ -5744,6 +5705,9 @@ function BridgeApi() {
 		}, SHORT_TIMEOUT, progress);
 	};
 	this.workflowList = function (progress) { return call("workflow_list", null, ANALYZE_TIMEOUT, progress); };
+	this.importForgeSchemas = function (source, allowInvalid, progress) {
+		return call("forge_schema_import", { source: source, allow_invalid: allowInvalid }, ANALYZE_TIMEOUT, progress);
+	};
 	this.forgeSchemaList = function (progress) {
 		return call("forge_schema_list", { schema_folder: cfg.forgeSchemasFolder || "" }, ANALYZE_TIMEOUT, progress);
 	};
@@ -5962,17 +5926,6 @@ function BridgeApi() {
 			.replace(/\\/g, "\\\\")
 			.replace(/'/g, "\\'")
 			.replace(/[\r\n]+/g, " ");
-	}
-	function findPythonModule() {
-		var base = (new File($.fileName)).parent,
-			candidates = [
-				new File(base.fsName + "/" + API_FILE + ".pyw"),
-				new File(base.fsName + "/" + API_FILE + ".py"),
-				new File(base.fsName + "/lib/" + API_FILE + ".pyw"),
-				new File(base.fsName + "/lib/" + API_FILE + ".py")
-			];
-		for (var i = 0; i < candidates.length; i++) if (candidates[i].exists) return candidates[i];
-		return null;
 	}
 	function waitForConnection(timeout, startup, launchStartedAt) {
 		var started = (new Date()).getTime(),
@@ -7163,7 +7116,7 @@ function Locale() {
 		errNoResult: ["Бэкенд не вернул результат.", "The backend returned no result."],
 		errPlacedBounds: ["Не удалось определить размер вставленного слоя.", "Could not determine placed layer bounds."],
 		errPythonMissingA: ["Не найден ", "Could not find "],
-		errPythonMissingB: [".pyw или .py рядом с JSX либо в подпапке lib.", ".pyw or .py next to JSX or in the lib subfolder."],
+		errPythonMissingB: [".pyw в папке venv. Запустите install_runtime.bat.", ".pyw in the venv folder. Run install_runtime.bat."],
 		errPythonExecute: ["Windows не смог запустить файл Python. Проверьте установку Python и ассоциацию файлов .pyw/.py:", "Windows could not launch the Python file. Check the Python installation and .pyw/.py file association:"],
 		errPythonInstallTimeout: ["Установка зависимостей Python не завершилась за отведённое время. Python может продолжать установку в фоне; повторите запуск скрипта позже.", "Python dependency installation did not finish within the allowed time. Python may continue installing in the background; run the script again later."],
 		errPythonStartupDetails: ["Python API завершил запуск с ошибкой.", "Python API startup failed."],
@@ -7326,7 +7279,7 @@ function Locale() {
 		outputImageFormat: ["Формат результата:", "Output format:"],
 		sizeWorkflowBinding: ["Размер будет записан в обнаруженные поля workflow.", "Size will be written to the detected workflow fields."], secondsShort: ["с", "s"],
 		visibleParameters: ["Параметры главного окна", "Main-window parameters"], workflowFolder: ["Папка API-workflow:", "API workflow folder:"],
-		forgeSchemaFolder: ["Папка схем Forge:", "Forge schema folder:"], workflowSettings: ["Настройки workflow", "Workflow settings"],
+		forgeSchemaFolder: ["Папка схем Forge:", "Forge schema folder:"], openForgeSchemaFolder: ["Открыть папку схем Forge", "Open Forge schema folder"], workflowSettings: ["Настройки workflow", "Workflow settings"],
 		forgeSchemaSettings: ["Настройки схемы Forge", "Forge schema settings"],
 		forgeSchemaSettingsNote: ["Поля сгруппированы по назначению. Скрытые поля используют значения по умолчанию из JSON-схемы. Модель и VAE / Text encoders всегда видимы.", "Fields are grouped by purpose. Hidden fields use defaults from the JSON schema. Model and VAE / Text encoders are always visible."],
 		alwaysVisible: ["всегда видно", "always visible"], backendLabel: ["Бэкенд", "Backend"], host: ["IP / хост:", "IP / host:"],
@@ -7678,71 +7631,73 @@ function jsonParse(text) {
 	return eval("(" + text + ")");
 }
 
-// SharedRuntime is preferred. System Python is a fallback only when it is absent.
+// Private runtime: all executable files and Forge schemas are installed in venv.
+function img2imgRuntimeFolder() {
+	var local = $.getenv("LOCALAPPDATA");
+	if (!local) throw new Error("LOCALAPPDATA is not defined.");
+	return new Folder(local + "/JazzyScripts/Img2imgHelperRuntime/venv");
+}
+function forgeRuntimeFolder() {
+	return new Folder(img2imgRuntimeFolder().fsName + "/forge-schemas");
+}
+function installedPythonModule() {
+	var root = img2imgRuntimeFolder(), module = new File(root.fsName + "/" + API_FILE + ".pyw");
+	if (new Folder(root.parent.fsName + "/install.lock").exists)
+		throw new Error("Runtime installation is in progress. Try again after it completes.");
+	if (!module.exists || !new File(root.fsName + "/Scripts/pythonw.exe").exists ||
+		!new File(root.fsName + "/launcher.vbs").exists || !new File(root.fsName + "/runtime_version.txt").exists ||
+		!forgeRuntimeFolder().exists)
+		throw new Error(str.errPythonMissingA + API_FILE + str.errPythonMissingB + "\n" + root.fsName);
+	return module;
+}
 function jazzyStartPython(moduleFile) {
-    if ($.os.toLowerCase().indexOf('windows') < 0) return moduleFile.execute();
-    var local = $.getenv('LOCALAPPDATA');
-    if (!local) throw new Error('LOCALAPPDATA is not defined.');
-    var root = local + '/JazzyScripts/SharedRuntime';
-    if (new Folder(root).exists) {
-        var python = new File(root + '/venv/Scripts/pythonw.exe');
-        var launcher = new File(root + '/launcher.vbs');
-        if (!python.exists || !launcher.exists)
-            throw new Error('Shared Python is incomplete. Run install_runtime.bat.');
-        var previous = $.getenv('JAZZYSCRIPTS_SERVER');
-        try {
-            $.setenv('JAZZYSCRIPTS_SERVER', moduleFile.fsName);
-            return launcher.execute();
-        } finally { $.setenv('JAZZYSCRIPTS_SERVER', previous || ''); }
-    }
-    // A private launcher avoids .pyw associations (which may point to an editor).
-    var base = new Folder(local + '/JazzyScripts');
-    if (!base.exists && !base.create()) throw new Error(str.errPythonExecute);
-    var appFolder = new Folder(base.fsName + '/' + APP.tempFolder);
-    if (!appFolder.exists && !appFolder.create()) throw new Error(str.errPythonExecute);
-    var stateFolder = new Folder(appFolder.fsName + '/state');
-    if (!stateFolder.exists && !stateFolder.create()) throw new Error(str.errPythonExecute);
-    var systemLauncher = new File(stateFolder.fsName + '/system-python-launcher.vbs');
-    function vbsString(value) { return '"' + String(value).replace(/"/g, '""') + '"'; }
-    var statusPath = stateFolder.fsName + '/startup.json';
-    var lines = [
-        'Option Explicit',
-        'Dim sh, fso, cmd, code, status, q, probe, program',
-        'Set sh = CreateObject("WScript.Shell")',
-        'Set fso = CreateObject("Scripting.FileSystemObject")',
-        'q = Chr(34)',
-        'sh.CurrentDirectory = ' + vbsString(moduleFile.parent.fsName),
-        'sh.Environment("PROCESS")("PYTHONUTF8") = "1"',
-        'sh.Environment("PROCESS")("PYTHONIOENCODING") = "utf-8"',
-        'sh.Environment("PROCESS").Remove "PYTHONHOME"',
-        'sh.Environment("PROCESS").Remove "PYTHONPATH"',
-        'program = ""',
-        'On Error Resume Next',
-        // Run probes hidden, explicitly checking Python 3.10+ rather than file association.
-        'For Each probe In Array("py.exe -3", "python.exe")',
-        '  Err.Clear',
-        '  code = sh.Run(probe & " -c " & q & "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" & q, 0, True)',
-        '  If Err.Number = 0 And code = 0 Then',
-        '    program = probe',
-        '    Exit For',
-        '  End If',
-        'Next',
-        'If Len(program) > 0 Then',
-        '  Err.Clear',
-        '  cmd = program & " " & q & ' + vbsString(moduleFile.fsName) + ' & q',
-        '  sh.Run cmd, 0, False',
-        '  If Err.Number = 0 Then WScript.Quit 0',
-        'End If',
-        'Set status = fso.CreateTextFile(' + vbsString(statusPath) + ', True, False)',
-        'status.WriteLine ' + vbsString('{"status":"error","message":"Could not start Python 3.10 or newer. Install SharedRuntime with install_runtime.bat or add Python to PATH."}'),
-        'status.Close',
-        'WScript.Quit 1'
-    ];
-    systemLauncher.encoding = 'UTF-16';
-    if (!systemLauncher.open('w')) throw new Error(str.errPythonExecute);
-    try {
-        if (systemLauncher.write('\uFEFF' + lines.join('\r\n')) === false)
-            throw new Error(str.errPythonExecute);
-    } finally { systemLauncher.close(); }
-    return systemLauncher.execute();
+	return new File(moduleFile.parent.fsName + "/launcher.vbs").execute();
+}
+function legacyFolderContainsForgeSchema(path) {
+	if (!path) return false;
+	var folder = new Folder(path);
+	if (!folder.exists) return false;
+	var files;
+	try { files = folder.getFiles("*.json"); } catch (_) { return false; }
+	for (var i = 0; i < files.length; i++) {
+		if (!(files[i] instanceof File)) continue;
+		var opened = false;
+		try {
+			files[i].encoding = "UTF-8";
+			opened = files[i].open("r");
+			if (!opened) continue;
+			var source = files[i].read(4096);
+			files[i].close(); opened = false;
+			if (source.indexOf("photoshop-helper-forge-schema") >= 0 && source.indexOf('"backend"') >= 0 && source.indexOf('"forge"') >= 0) return true;
+		} catch (_) {
+			if (opened) try { files[i].close(); } catch (_) { }
+		}
+	}
+	return false;
+}
+function migrateForgeSchemas(progress) {
+	var target = forgeRuntimeFolder(), oldPath = String(cfg.forgeSchemasFolder || ""),
+		oldFolder = oldPath ? new Folder(oldPath) : null, allowInvalid = !!(oldFolder && oldFolder.exists);
+	function sameFolder(a, b) { return a.fsName.toLowerCase() == b.fsName.toLowerCase(); }
+	// Settings may point at a custom folder or at schemas formerly shipped with JSX.
+	// The Python helper copies once per source, retaining filenames and backups.
+	if (!oldFolder || !oldFolder.exists) {
+		var scriptFolder = new File($.fileName).parent,
+			candidates = [new Folder(scriptFolder.fsName + "/forge-schemas"),
+				new Folder(scriptFolder.fsName + "/lib/forge-schemas"), scriptFolder,
+				new Folder(scriptFolder.fsName + "/lib")];
+		oldFolder = null;
+		for (var i = 0; i < candidates.length; i++) {
+			if (legacyFolderContainsForgeSchema(candidates[i].fsName)) {
+				oldFolder = candidates[i]; allowInvalid = i < 2; break;
+			}
+		}
+	}
+	if (oldFolder && oldFolder.exists && !sameFolder(oldFolder, target)) {
+		var result = api.importForgeSchemas(oldFolder.fsName, allowInvalid, progress);
+		// Preset IDs remain the filenames. Refresh only the catalog, not profiles or selection.
+		if (result && result.imported) cfg.forgeCatalog = cfg.data.forgeCatalog = [];
+	}
+	cfg.forgeSchemasFolder = cfg.data.forgeSchemasFolder = target.fsName;
+	if (globalSettings) globalSettings.forgeSchemasFolder = globalSettings.data.forgeSchemasFolder = target.fsName;
 }
