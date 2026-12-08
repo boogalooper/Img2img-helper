@@ -12,6 +12,13 @@ MANIFEST = 'forge-schema-defaults.json'
 IMPORTS = 'forge-schema-imports.json'
 FILES = ('img2img-api.pyw', 'install_runtime_files.py')
 SCHEMA_LOCK = threading.RLock()
+DATA_MIGRATION = 'runtime-data-migrated.json'
+PERSISTENT_DATA = (
+    'state/runtime.json', 'state/translation.json',
+    'updates/settings.json', 'updates/checked.json',
+    'updates/release.json', 'updates/seen.json',
+)
+RUNTIME_DIRECTORIES = ('state', 'updates', 'cache/workflows', 'tmp/generation')
 
 
 def digest(data):
@@ -137,12 +144,36 @@ def import_schemas(source, root, allow_invalid=False):
         return {'imported': count, 'backups': backups}
 
 
+def migrate_runtime_data(root):
+    """Keep existing preferences; never resurrect old data after migration."""
+    for name in RUNTIME_DIRECTORIES:
+        (root / name).mkdir(parents=True, exist_ok=True)
+    marker = root / DATA_MIGRATION
+    if marker.is_file():
+        return
+    local = os.environ.get('LOCALAPPDATA')
+    if not local:
+        return
+    legacy = Path(local) / 'JazzyScripts' / 'img2img helper'
+    if legacy.resolve() == root.resolve():
+        return
+    for name in PERSISTENT_DATA:
+        source, target = legacy / name, root / name
+        if source.is_file() and not target.exists():
+            copy_checked(source, target)
+            print(f'Preserved runtime data: {name}')
+    # Old logs, transient startup status, cache and generated images are not
+    # runtime preferences. Leave them untouched, and rebuild caches on demand.
+    save_map(marker, {'completed': True})
+
+
 def install(payload, root, installer):
     for name in FILES:
         if not (payload / name).is_file():
             raise FileNotFoundError(payload / name)
     root.mkdir(parents=True, exist_ok=True)
     install_defaults(payload, root)
+    migrate_runtime_data(root)
     for name in FILES:
         copy_checked(payload / name, root / name)
     copy_checked(installer, root / 'install_runtime.bat')
@@ -160,6 +191,9 @@ def self_test(root):
     folder = root / SCHEMA_FOLDER
     if not folder.is_dir() or not schema_files(folder):
         raise ValueError(f'No Forge schemas found: {folder}')
+    for name in RUNTIME_DIRECTORIES:
+        if not (root / name).is_dir():
+            raise FileNotFoundError(root / name)
     # Customized or even malformed user JSON should not prevent a Python update.
     # The server's existing validator reports invalid schemas in Photoshop.
     print('OK - runtime sources and Forge schema folder')

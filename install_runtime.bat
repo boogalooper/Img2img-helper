@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=5"
-set "SCRIPT_VERSION=0.269"
+set "INSTALLER_VERSION=6"
+set "SCRIPT_VERSION=0.270"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\Img2imgHelperRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"

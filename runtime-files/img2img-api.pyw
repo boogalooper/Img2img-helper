@@ -47,13 +47,12 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.242"
-API_BUILD_ID = "0.269-runtime"
+VERSION = "0.270"
+API_BUILD_ID = "0.270-runtime"
 
 # Общая идентичность приложения и служебных путей.
 APP = {
     "name": "img2img helper",
-    "data_folder": "img2img helper",
     "schema_folder": "forge-schemas",
     "runtime_file": "runtime.json",
     "startup_file": "startup.json",
@@ -201,29 +200,17 @@ STANDARD_CONTROL_ORDER = [
 # ============================================================================
 # КАТАЛОГИ ПРИЛОЖЕНИЯ, ЛОГИРОВАНИЕ И ОБЩИЕ УТИЛИТЫ
 # ============================================================================
-def _local_appdata() -> Path:
-    """Возвращает пользовательский каталог LocalAppData.
-
-    На Windows обычно это ``C:\\Users\\...\\AppData\\Local``. Fallback нужен
-    для тестирования на других ОС и не влияет на основное Windows-применение.
-    """
-
-    value = os.environ.get("LOCALAPPDATA")
-    if value:
-        return Path(value)
-    return Path.home() / ".local" / "share"
-
-
-APP_DIR = _local_appdata() / "JazzyScripts" / APP["data_folder"]
+APP_DIR = SCRIPT_DIR
 CACHE_DIR = APP_DIR / "cache"
 WORKFLOW_CACHE_DIR = CACHE_DIR / "workflows"
-TEMP_DIR = APP_DIR / "temp"
+TEMP_DIR = APP_DIR / "tmp" / "generation"
 STATE_DIR = APP_DIR / "state"
 RUNTIME_FILE = STATE_DIR / APP["runtime_file"]
 STARTUP_FILE = STATE_DIR / APP["startup_file"]
 LOG_FILE = APP_DIR / APP["log_file"]
+UPDATES_DIR = APP_DIR / "updates"
 
-for _directory in (APP_DIR, CACHE_DIR, WORKFLOW_CACHE_DIR, TEMP_DIR, STATE_DIR):
+for _directory in (APP_DIR, CACHE_DIR, WORKFLOW_CACHE_DIR, TEMP_DIR, STATE_DIR, UPDATES_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -9697,7 +9684,7 @@ class ReleaseUpdates:
         threading.Thread(target=self.watch, name="ReleaseUpdates", daemon=True).start()
 
 
-UPDATES = ReleaseUpdates(APP_DIR / "updates")
+UPDATES = ReleaseUpdates(UPDATES_DIR)
 
 
 def apply_handshake(message: Dict[str, Any]) -> Dict[str, Any]:

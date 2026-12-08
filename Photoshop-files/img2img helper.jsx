@@ -21,6 +21,7 @@ var APP = {
 	uuid: "5f6f57dc-80c8-49b4-9ea9-405d132b7b30",
 	settingsFile: "img2img helper.desc",
 	tempFolder: "img2img helper",
+	runtimePath: "JazzyScripts/Img2imgHelperRuntime/venv",
 	comfyUploadSubfolder: "img2img-helper",
 	startupFile: "state/startup.json",
 	generatedLayerName: "generated image",
@@ -32,7 +33,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.269",
+	VER = "0.271",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -40,7 +41,7 @@ var APP = {
 	API_PORT_SEND = 6380,
 	API_PORT_LISTEN = 6381,
 	API_PROTOCOL = 3,
-	API_BUILD_ID = "0.269-runtime",
+	API_BUILD_ID = "0.270-runtime",
 	// Пользовательские runtime-таймауты имеют те же default/границы в JSX и Python.
 	GENERATION_TIMEOUT_DEFAULT = 20 * 60,
 	GENERATION_TIMEOUT_MIN = 30,
@@ -3566,11 +3567,11 @@ function ReleaseUpdateRuntime() {
 	this.enabled = function () { return status.enabled === true; };
 	this.setEnabled = function (value) { this.setStatus(api.updateSettings(!!value)); };
 	function openRelease(version) {
-		var local = $.getenv("LOCALAPPDATA");
-		if (!local) throw new Error(str.errUpdateOpen);
+		var folder = new Folder(img2imgRuntimeFolder().fsName + "/updates");
+		if (!folder.exists && !folder.create()) throw new Error(str.errUpdateOpen);
 		// InternetShortcut открывается штатным браузером Windows без shell-команд.
 		// URL строится из фиксированного репозитория и проверенного номера версии.
-		var link = new File(local + "/JazzyScripts/" + APP.tempFolder + "/updates/release.url");
+		var link = new File(folder.fsName + "/release.url");
 		link.encoding = "UTF8";
 		if (!link.open("w")) throw new Error(str.errUpdateOpen);
 		try {
@@ -6011,9 +6012,8 @@ function BridgeApi() {
 		}
 	}
 	function startupStatusFile() {
-		var root = "";
-		try { root = String($.getenv("LOCALAPPDATA") || ""); } catch (_) { }
-		return root ? new File(root + "/JazzyScripts/" + APP.tempFolder + "/" + APP.startupFile) : null;
+		try { return new File(img2imgRuntimeFolder().fsName + "/" + APP.startupFile); }
+		catch (_) { return null; }
 	}
 	function startupLogPath() {
 		var statusFile = startupStatusFile();
@@ -7104,7 +7104,7 @@ function Locale() {
 		noAvailableValues: ["нет доступных значений; генерация отключена", "no available values; generation is disabled"],
 		invalidForgeSchema: ["Ошибка схемы Forge", "Invalid Forge schema"], unknownFile: ["неизвестный файл", "unknown file"],
 		errApiConnection: ["Нет соединения с Python API.", "Cannot connect to Python API."],
-		errApiTimeout: ["Превышено время ожидания ответа Python API. Лог: %LOCALAPPDATA%\\JazzyScripts\\" + APP.tempFolder + "\\" + API_FILE + ".log", "Python API response timed out. Log: %LOCALAPPDATA%\\JazzyScripts\\" + APP.tempFolder + "\\" + API_FILE + ".log"],
+		errApiTimeout: ["Превышено время ожидания ответа Python API. Лог: %LOCALAPPDATA%\\" + APP.runtimePath.replace(/\//g, "\\") + "\\" + API_FILE + ".log", "Python API response timed out. Log: %LOCALAPPDATA%\\" + APP.runtimePath.replace(/\//g, "\\") + "\\" + API_FILE + ".log"],
 		errApiInvalidAnswer: ["Python API вернул повреждённый ответ.", "Python API returned an invalid response."],
 		errApiProtocolA: ["Запущена несовместимая версия протокола Python API (", "An incompatible Python API protocol is running ("],
 		errApiProtocolB: ["). Ожидается версия ", "). Expected protocol: "], errEmptyApiAnswer: ["Пустой ответ Python API.", "Empty response from Python API."],
@@ -7635,7 +7635,7 @@ function jsonParse(text) {
 function img2imgRuntimeFolder() {
 	var local = $.getenv("LOCALAPPDATA");
 	if (!local) throw new Error("LOCALAPPDATA is not defined.");
-	return new Folder(local + "/JazzyScripts/Img2imgHelperRuntime/venv");
+	return new Folder(local + "/" + APP.runtimePath);
 }
 function forgeRuntimeFolder() {
 	return new Folder(img2imgRuntimeFolder().fsName + "/forge-schemas");
