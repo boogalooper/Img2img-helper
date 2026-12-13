@@ -33,7 +33,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.271",
+	VER = "0.272",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -41,7 +41,7 @@ var APP = {
 	API_PORT_SEND = 6380,
 	API_PORT_LISTEN = 6381,
 	API_PROTOCOL = 3,
-	API_BUILD_ID = "0.270-runtime",
+	API_BUILD_ID = "0.272-runtime",
 	// Пользовательские runtime-таймауты имеют те же default/границы в JSX и Python.
 	GENERATION_TIMEOUT_DEFAULT = 20 * 60,
 	GENERATION_TIMEOUT_MIN = 30,
@@ -118,6 +118,7 @@ var APP = {
 	lr = new AM("layer"),
 	layerMetadata = new LayerMetadata(),
 	initialState = null,
+	initialDocument = null,
 	generationResultPlaced = false,
 	startupProgress = null,
 	isCancelled = false,
@@ -186,8 +187,8 @@ function backendStartupError(message) {
 	return error;
 }
 function restoreInitialDocumentState() {
-	if (generationResultPlaced || !initialState || !app.documents.length) return;
-	try { app.activeDocument.activeHistoryState = initialState; }
+	if (generationResultPlaced || !initialState || !initialDocument) return;
+	try { initialDocument.activeHistoryState = initialState; }
 	catch (_) { }
 }
 // dialogEnvKey хранит только режим обычных запусков. Action имеет собственный
@@ -209,11 +210,12 @@ function init() {
 	actionPlaybackMode = action.isPlayback();
 	var launchArguments = action.getLaunchArguments();
 	filePlaybackMode = !!launchArguments.file;
-	if (!app.documents.length) {
+	if (!apl.getProperty("numberOfDocuments")) {
 		if (isStrictPlayback()) throw new Error(str.errNoDocument);
 		return;
 	}
-	initialState = app.activeDocument.activeHistoryState;
+	initialDocument = app.activeDocument;
+	initialState = initialDocument.activeHistoryState;
 	if (doc.getProperty("mode").value != "RGBColor") throw new Error(str.errMode);
 	var playbackCount = action.getPlaybackParameterCount(),
 		settingsWarnings = [];
@@ -265,7 +267,7 @@ function init() {
 		junk: null,
 		inpaint: false
 	};
-	app.activeDocument.suspendHistory(localize(str.historyCheckSelection), "checkSelection(selection)");
+	initialDocument.suspendHistory(localize(str.historyCheckSelection), "checkSelection(selection)");
 	if (!selection.result) {
 		if (isStrictPlayback()) throw new Error(str.errNoSelection);
 		return;
@@ -609,6 +611,7 @@ function mainDialog(selection, initial, responseSeconds) {
 	bLoadMetadata.text = "LOAD"; bLoadMetadata.helpTip = str.loadLayerMetadata;
 	bSettings.text = "⚙"; bSettings.helpTip = str.scriptSettings; bSettings.alignment = ["right", "center"];
 	bOk.text = str.generate;
+	var dialogLayerMetadata = layerMetadata.read();
 	updateMetadataButton(); showControls();
 	var showInitialDiagnostics = !!state.schema;
 	w.onShow = function () {
@@ -618,7 +621,7 @@ function mainDialog(selection, initial, responseSeconds) {
 		showPendingNotices(diagnosticSchema);
 	};
 	bLoadMetadata.onClick = function () {
-		var metadata = layerMetadata.read();
+		var metadata = dialogLayerMetadata;
 		if (!metadata) { updateMetadataButton(); return; }
 		try {
 			ui.runWithPaletteProgress(str.progressInitializing, function (progress) {
@@ -684,7 +687,7 @@ function mainDialog(selection, initial, responseSeconds) {
 		tWH.text = str.selection + selectionBounds.width + "x" + selectionBounds.height + " (" + roundTo(selectionBounds.width * selectionBounds.height / 1000000, 2) + " MP)";
 	}
 	function updateMetadataButton() {
-		var hasMetadata = layerMetadata.read() != null,
+		var hasMetadata = dialogLayerMetadata != null,
 			loadWidth = hasMetadata ? ui.loadMetadataButtonWidth : 0,
 			buttonsWidth = ui.mainSettingsButtonWidth + loadWidth,
 			textWidth = ui.headerTextWidth(hasMetadata);
@@ -2419,12 +2422,13 @@ function GenerationRuntime() {
 			var currentBackend = backend.schemaBackend(schema),
 				profile = backend.schemaProfile(schema),
 				inpaintMode = getComfyInpaintMode(selection, schema);
+			selection.canvasSize = null;
 			fitSelectionBounds(selection, resolveProfileSizeMultiple(schema, profile));
 			var exportBounds = selection.exportGeometry ? selection.exportGeometry.bounds : selection.bounds,
 				targetSize = getProfileTargetSize(exportBounds, profile, schema),
 				width = targetSize.width,
 				height = targetSize.height;
-			app.activeDocument.suspendHistory(localize(str.historyPrepareSelection), "prepareSelectionLayer(selection)");
+			initialDocument.suspendHistory(localize(str.historyPrepareSelection), "prepareSelectionLayer(selection)");
 			var directComfyFolder = currentBackend == BACKEND_COMFY ? backend.comfyUploadFolder() : "",
 				exportedFiles;
 			if (directComfyFolder) {
@@ -2539,7 +2543,7 @@ function GenerationRuntime() {
 			placementResultFile = resultFile;
 			placementSelection = selection;
 			try {
-				app.activeDocument.suspendHistory(localize(str.historyPlaceResult), "placeResultHistory()");
+				initialDocument.suspendHistory(localize(str.historyPlaceResult), "placeResultHistory()");
 				// С этого момента результат принадлежит документу, и ошибки
 				// финализации не должны откатывать историю к initialState.
 				generationResultPlaced = true;
@@ -2650,7 +2654,7 @@ function GenerationRuntime() {
 		doc.makeSelection(selection.bounds);
 	}
 	function exportSelectionFiles(selection, width, height, requestId, inpaintMode, preferredFolder) {
-		var hst = activeDocument.activeHistoryState,
+		var hst = initialDocument.activeHistoryState,
 			hiddenLayerIds = [],
 			c = null,
 			geometry = selection.exportGeometry,
@@ -2711,7 +2715,7 @@ function GenerationRuntime() {
 			try { if (maskFile && maskFile.exists) maskFile.remove(); } catch (_) { }
 			throw exportError;
 		} finally {
-			activeDocument.activeHistoryState = hst;
+			initialDocument.activeHistoryState = hst;
 			// History State обычно возвращает видимость, но Photoshop не всегда
 			// полностью восстанавливает индивидуальные visible-флаги вложенных
 			// слоёв после Hide + Flatten. Поэтому явно показываем только те
@@ -2730,10 +2734,8 @@ function GenerationRuntime() {
 		if (maskFile && !maskFile.exists) throw new Error(str.errSaveMask);
 		return { input: inputFile, mask: maskFile };
 		function resizeDocument(targetWidth, targetHeight) {
-			var resolution = Number(doc.getProperty("resolution")) || 72,
-				currentWidth = Math.round(Number(doc.getProperty("width")) * resolution / 72),
-				currentHeight = Math.round(Number(doc.getProperty("height")) * resolution / 72);
-			if (currentWidth != targetWidth || currentHeight != targetHeight) doc.imageSize(targetWidth, targetHeight);
+			var size = doc.pixelDimensions();
+			if (size.width != targetWidth || size.height != targetHeight) doc.imageSize(targetWidth, targetHeight);
 		}
 		function hideLayersAboveSource(layerId) {
 			var length = doc.getProperty("numberOfLayers"),
@@ -2770,11 +2772,12 @@ function GenerationRuntime() {
 			}
 			return ids;
 			function addVisibleLayer(index) {
-				var id = lr.getProperty("layerID", false, index, true),
-					visible = true;
-				try { visible = !!lr.getProperty("visible", false, id); }
+				var visible = true;
+				try { visible = !!lr.getProperty("visible", false, index, true); }
 				catch (_) { }
-				if (visible && !arrayContains(ids, id)) ids.push(id);
+				if (!visible) return;
+				var id = lr.getProperty("layerID", false, index, true);
+				if (!arrayContains(ids, id)) ids.push(id);
 			}
 		}
 	}
@@ -2817,9 +2820,12 @@ function GenerationRuntime() {
 		// итоговой маски явно возвращаемся к только что вставленному результату,
 		// иначе Make попытается добавить вторую маску к служебному слою.
 		var resultLayerId = lr.getProperty("layerID");
-		try { doc.makeSelectionFromLayer("mask", selection.junk); }
-		catch (_) { doc.makeSelection(visibleTarget); }
-		if (!doc.hasProperty("selection")) doc.makeSelection(visibleTarget);
+		var maskLoaded = false;
+		try {
+			doc.makeSelectionFromLayer("mask", selection.junk);
+			maskLoaded = doc.hasProperty("selection");
+		} catch (_) { }
+		if (!maskLoaded) doc.makeSelection(visibleTarget);
 		doc.selectLayersByIDs([resultLayerId]);
 		doc.makeSelectionMask();
 		doc.deleteLayer(selection.junk);
@@ -2832,12 +2838,9 @@ function GenerationRuntime() {
 	}
 	function isGeneratedLayerName(name) { return String(name) == APP.generatedLayerName; }
 	function checkSelection(res) {
-		if (!apl.getProperty("numberOfDocuments")) return;
 		var quickMaskActive = !!doc.getProperty("quickMask"),
-			quickMaskHadSelection = quickMaskActive && doc.hasProperty("selection"),
-			quickMaskOuterBounds = quickMaskHadSelection
-				? doc.descToObject(doc.getProperty("selection").value)
-				: null;
+			quickMaskOuterBounds = quickMaskActive ? doc.selectionBounds() : null,
+			quickMaskHadSelection = !!quickMaskOuterBounds;
 		// Inpaint включается только когда Quick Mask была активна и в ней
 		// существовало непустое выделение. Границы области генерации при этом
 		// фиксируются ДО выхода из Quick Mask: это внешнее выделение, внутри
@@ -2848,23 +2851,24 @@ function GenerationRuntime() {
 		// Если Quick Mask была пустой, после выхода используем обычную
 		// selection и работаем как обычный img2img, без inpaint.
 		if (quickMaskActive) doc.quickMask("clearEvent");
-		if (doc.hasProperty("selection")) {
+		var bounds = doc.selectionBounds();
+		if (bounds) {
 			res.result = true;
 			res.inpaint = quickMaskHadSelection;
-			res.bounds = quickMaskOuterBounds ||
-				doc.descToObject(doc.getProperty("selection").value);
-			fitSelectionBounds(res, 1);
+			res.bounds = quickMaskOuterBounds || bounds;
+			fitSelectionBounds(res, 1, true);
 			return;
 		}
 		if (isGeneratedLayerName(lr.getProperty("name"))) {
 			doc.makeSelectionFromLayer("transparencyEnum");
-			if (doc.hasProperty("selection")) {
+			bounds = doc.selectionBounds();
+			if (bounds) {
 				res.result = true;
-				res.bounds = doc.descToObject(doc.getProperty("selection").value);
+				res.bounds = bounds;
 				res.previousGeneration = lr.getProperty("layerID");
 			}
 			doc.deselect();
-			if (res.result) fitSelectionBounds(res, 1);
+			if (res.result) fitSelectionBounds(res, 1, false);
 		}
 	}
 	function placeResultHistory() {
@@ -5449,12 +5453,12 @@ function generationStageTwo() { return generationProgress.stageTwo(); }
 // По умолчанию выделение уменьшается до ближайшей меньшей кратности.
 // Схема может выбрать режим pad: тогда исходное выделение сохраняется, а
 // exportGeometry расширяет только временную область экспорта до кратности.
-function fitSelectionBounds(res, multiple) {
+function fitSelectionBounds(res, multiple, hasSelection) {
 	multiple = clamp(parseInt(multiple, 10) || 1, 1, 256);
 	if (!res.sourceBounds) res.sourceBounds = cloneObj(res.bounds);
 	var source = res.sourceBounds,
 		b = res.bounds,
-		resolution = doc.getProperty("resolution");
+		size = res.canvasSize || (res.canvasSize = doc.pixelDimensions());
 	b.top = source.top;
 	b.left = source.left;
 	b.right = source.right;
@@ -5462,8 +5466,8 @@ function fitSelectionBounds(res, multiple) {
 	var canvas = {
 		top: 0,
 		left: 0,
-		right: Math.round(doc.getProperty("width") * resolution / 72),
-		bottom: Math.round(doc.getProperty("height") * resolution / 72)
+		right: size.width,
+		bottom: size.height
 	};
 	var clipped = b.top < canvas.top || b.left < canvas.left || b.right > canvas.right || b.bottom > canvas.bottom;
 	b.top = Math.max(canvas.top, Math.round(b.top));
@@ -5502,7 +5506,7 @@ function fitSelectionBounds(res, multiple) {
 			}
 		};
 	} else res.exportGeometry = null;
-	if (clipped && doc.hasProperty("selection")) doc.makeSelection(b);
+	if (clipped && (hasSelection === undefined ? doc.hasProperty("selection") : hasSelection)) doc.makeSelection(b);
 	function fitAxis(startKey, endKey, limit) {
 		var start = b[startKey],
 			end = b[endKey],
@@ -5560,18 +5564,18 @@ function LayerMetadata() {
 	this.write = function () {
 		if (!ensureLibrary() || !cur) return false;
 		try {
-			var xmp;
-			try { xmp = new XMPMeta(app.activeDocument.activeLayer.xmpMetadata.rawData); }
+			var xmp, metadata = initialDocument.activeLayer.xmpMetadata;
+			try { xmp = new XMPMeta(metadata.rawData); }
 			catch (_) { xmp = new XMPMeta(); }
 			xmp.setProperty(APP.xmp.namespace, APP.xmp.property, jsonStringify(cur));
-			app.activeDocument.activeLayer.xmpMetadata.rawData = xmp.serialize();
+			metadata.rawData = xmp.serialize();
 			return true;
 		} catch (_) { return false; }
 	};
 	this.read = function () {
-		if (!ensureLibrary() || !app.documents.length) return null;
+		if (!ensureLibrary() || !initialDocument) return null;
 		try {
-			var xmp = new XMPMeta(app.activeDocument.activeLayer.xmpMetadata.rawData);
+			var xmp = new XMPMeta(initialDocument.activeLayer.xmpMetadata.rawData);
 			if (!xmp.doesPropertyExist(APP.xmp.namespace, APP.xmp.property)) return null;
 			var source = xmp.getProperty(APP.xmp.namespace, APP.xmp.property).value.toString(),
 				value = null;
@@ -6808,12 +6812,26 @@ function AM(target, order) {
 		return descriptorMode ? desc : getDescValue(desc, propertyId);
 	};
 	this.hasProperty = function (property, id, indexMode) {
-		var propertyId = s2t(property), ref = new AR();
-		ref.putProperty(s2t("property"), propertyId);
-		if (id !== undefined && id !== null) {
-			if (indexMode) ref.putIndex(target, id); else ref.putIdentifier(target, id);
-		} else ref.putEnumerated(target, s2t("ordinal"), s2t("targetEnum"));
-		try { return executeActionGet(ref).hasKey(propertyId); } catch (_) { return false; }
+		try { return this.getProperty(property, true, id, indexMode).hasKey(s2t(property)); }
+		catch (_) { return false; }
+	};
+	this.selectionBounds = function () {
+		var d;
+		try { d = this.getProperty("selection", true); }
+		catch (_) { return null; }
+		var key = s2t("selection");
+		return d.hasKey(key) ? this.descToObject(d.getObjectValue(key)) : null;
+	};
+	this.pixelDimensions = function () {
+		var self = this, resolution = null;
+		function pixels(property) {
+			var d = self.getProperty(property, true), key = s2t(property),
+				value = d.getUnitDoubleValue(key);
+			if (d.getUnitDoubleType(key) == s2t("pixelsUnit")) return Math.round(value);
+			if (resolution === null) resolution = Number(self.getProperty("resolution")) || 72;
+			return Math.round(value * resolution / 72);
+		}
+		return { width: pixels("width"), height: pixels("height") };
 	};
 	this.setProperty = function (property, value) {
 		var propertyId = s2t(property), ref = new AR();

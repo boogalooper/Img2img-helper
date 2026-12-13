@@ -11,6 +11,7 @@ SCHEMA_FOLDER = 'forge-schemas'
 MANIFEST = 'forge-schema-defaults.json'
 IMPORTS = 'forge-schema-imports.json'
 FILES = ('img2img-api.pyw', 'install_runtime_files.py')
+SUPPORT_FILES = ('stop_server.ps1',)
 SCHEMA_LOCK = threading.RLock()
 DATA_MIGRATION = 'runtime-data-migrated.json'
 PERSISTENT_DATA = (
@@ -168,13 +169,13 @@ def migrate_runtime_data(root):
 
 
 def install(payload, root, installer):
-    for name in FILES:
+    for name in FILES + SUPPORT_FILES:
         if not (payload / name).is_file():
             raise FileNotFoundError(payload / name)
     root.mkdir(parents=True, exist_ok=True)
     install_defaults(payload, root)
     migrate_runtime_data(root)
-    for name in FILES:
+    for name in FILES + SUPPORT_FILES:
         copy_checked(payload / name, root / name)
     copy_checked(installer, root / 'install_runtime.bat')
     for source in (payload / 'README.md', payload.parent / 'README.md'):
@@ -188,6 +189,9 @@ def self_test(root):
     for name in FILES:
         path = root / name
         compile(path.read_bytes(), str(path), 'exec')
+    for name in SUPPORT_FILES:
+        if not (root / name).is_file():
+            raise FileNotFoundError(root / name)
     folder = root / SCHEMA_FOLDER
     if not folder.is_dir() or not schema_files(folder):
         raise ValueError(f'No Forge schemas found: {folder}')

@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=6"
-set "SCRIPT_VERSION=0.270"
+set "INSTALLER_VERSION=7"
+set "SCRIPT_VERSION=0.272"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\Img2imgHelperRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"
@@ -147,6 +147,10 @@ if errorlevel 1 (
 )
 if not exist "%PAYLOAD%\img2img-api.pyw" exit /b 1
 if not exist "%PAYLOAD%\install_runtime_files.py" exit /b 1
+if not exist "%PAYLOAD%\stop_server.ps1" (
+    echo [ERROR] Missing runtime-files\stop_server.ps1. Extract the complete archive.
+    exit /b 1
+)
 if not exist "%PAYLOAD%\forge-schemas\forge_model_hints.json" exit /b 1
 exit /b 0
 
@@ -238,11 +242,11 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-rem Never shut down a running generation or another script's server.
-powershell.exe -NoProfile -Command "$f=Join-Path $env:VENV 'server.lock'; $h=$null; try { if (Test-Path -LiteralPath $f) { $h=[IO.File]::Open($f,'Open','ReadWrite','ReadWrite'); $h.Lock(0,1); $h.Unlock(0,1) } } catch { exit 1 } finally { if ($h) { $h.Dispose() } }; foreach ($p in 6380,6381) { $s=New-Object Net.Sockets.TcpClient; try { $t=$s.ConnectAsync('127.0.0.1',$p); if ($t.Wait(300) -and $s.Connected) { exit 1 } } catch {} finally { $s.Dispose() } }; exit 0"
+rem Ask only the verified private server to stop; never kill a process.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PAYLOAD%\stop_server.ps1" -Venv "%VENV%"
 if errorlevel 1 (
-    echo [ERROR] Img2img helper ports are in use, or the port check failed.
-    echo Finish any running operation and close the Python server before retrying.
+    echo [ERROR] Cannot safely stop img2img helper or verify the runtime is free.
+    echo Finish any running operation and retry.
     exit /b 1
 )
 exit /b 0

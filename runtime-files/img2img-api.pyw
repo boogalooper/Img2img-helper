@@ -47,8 +47,8 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.270"
-API_BUILD_ID = "0.270-runtime"
+VERSION = "0.272"
+API_BUILD_ID = "0.272-runtime"
 
 # Общая идентичность приложения и служебных путей.
 APP = {
@@ -5675,7 +5675,11 @@ def forge_catalog(
         updates["current"] = _forge_catalog_current_from_options(options)
 
     if refresh_sources:
-        workers = min(len(refresh_sources), len(FORGE_CATALOG_SOURCES))
+        # Catalog endpoints are independent I/O calls. Limit simultaneous
+        # responses on small hosts; generation itself always has one slot.
+        cpu = os.cpu_count() or 1
+        limit = 2 if cpu < 4 else 4 if cpu < 12 else len(FORGE_CATALOG_SOURCES)
+        workers = min(len(refresh_sources), limit)
         raw_results: Dict[str, Any] = {}
         with ThreadPoolExecutor(
             max_workers=max(1, workers),
@@ -7950,6 +7954,8 @@ GENERATION_SUBMIT_LOCK = threading.RLock()
 CANCELLED_REQUESTS: set[str] = set()
 CANCELLED_REQUESTS_LOCK = threading.Lock()
 WORKER_STOP = threading.Event()
+API_REQUEST_GATE = threading.RLock()
+INITIALIZATION_DONE = threading.Event()
 
 
 def extract_history_entry(history: Dict[str, Any], prompt_id: str) -> Optional[Dict[str, Any]]:
@@ -9819,9 +9825,25 @@ def handle_command(command: Dict[str, Any]) -> None:
             return
 
         if command_type == "shutdown":
-            answer({"stopping": True, "build_id": API_BUILD_ID}, request_id)
-            WORKER_STOP.set()
-            BACKEND_MONITOR_WAKE.set()
+            # Include the current shutdown request in active_requests. Do not
+            # stop between reservation and worker start, or during cancellation.
+            with API_REQUEST_GATE, GENERATION_SUBMIT_LOCK:
+                with UPDATES.lock:
+                    other_requests = UPDATES.active_requests > 1
+                busy = (
+                    other_requests or not INITIALIZATION_DONE.is_set()
+                    or GENERATION.active or GENERATION.queued
+                    or GENERATION_QUEUE.unfinished_tasks > 0
+                    or forge_post_in_progress()
+                    or OPTIONAL_MODULES_ACTIVE.is_set()
+                    or any(not job.confirmed for job in list(PENDING_CANCELLATIONS.values()))
+                )
+                if busy:
+                    answer({"stopping": False, "status": "busy", "build_id": API_BUILD_ID}, request_id)
+                    return
+                answer({"stopping": True, "status": "stopping", "build_id": API_BUILD_ID}, request_id)
+                WORKER_STOP.set()
+                BACKEND_MONITOR_WAKE.set()
             try:
                 with socket.create_connection((API_HOST, API_RECEIVE_PORT), timeout=1):
                     pass
@@ -10108,8 +10130,11 @@ def handle_client(client_socket: socket.socket) -> None:
         # accept(). На пустое соединение нельзя отправлять ответ: listener JSX
         # ещё не открыт, и поток зря потратит время на повторные подключения.
         if command:
-            UPDATES.request_started()
-            update_request_started = True
+            with API_REQUEST_GATE:
+                if WORKER_STOP.is_set():
+                    return
+                UPDATES.request_started()
+                update_request_started = True
             handle_command(command)
     except TimeoutError:
         # Полного command/request_id ещё нет; не посылаем бесхозный ответ
@@ -10271,7 +10296,12 @@ def initialize_server_runtime() -> None:
         name="OptionalModules",
         daemon=True,
     )
-    optional_modules_thread.start()
+    OPTIONAL_MODULES_ACTIVE.set()
+    try:
+        optional_modules_thread.start()
+    except Exception:
+        OPTIONAL_MODULES_ACTIVE.clear()
+        raise
     # Временные файлы очищаются после публикации ready.
     try:
         cleanup_old_temp_files()
@@ -10305,8 +10335,14 @@ def start_local_server() -> None:
     server.settimeout(1.0)
     write_startup_status("starting", "Preparing Python API")
 
+    def initialize():
+        try:
+            initialize_server_runtime()
+        finally:
+            INITIALIZATION_DONE.set()
+
     initialization_thread = threading.Thread(
-        target=initialize_server_runtime,
+        target=initialize,
         name="InitializationWorker",
         daemon=True,
     )
