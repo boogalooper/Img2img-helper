@@ -2,29 +2,40 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=7"
-set "SCRIPT_VERSION=0.272"
+set "INSTALLER_VERSION=8"
+set "SCRIPT_VERSION=0.273"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\Img2imgHelperRuntime"
 set "VENV=%RUNTIME%\venv"
-set "UV_DIR=%VENV%\uv"
-set "UV_STAGE=%VENV%\uv.new"
+set "SHARED=%LOCALAPPDATA%\JazzyScripts\SharedRuntime"
+set "UV_VERSION=0.12.19"
+set "UV_DIR=%SHARED%\uv\%UV_VERSION%"
+set "UV_STAGE=%SHARED%\uv\%UV_VERSION%.new"
+set "INSTALL_LOCK=%SHARED%\install.lock"
+set "LOCK_HELD=0"
+set "MIGRATED=0"
+set "LOCAL_LOCK_HELD=0"
+set "LOCAL_LOCK=%RUNTIME%\install.lock"
+set "PYTHONNOUSERSITE=1"
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "LEGACY=%RUNTIME%\venv.legacy"
 set "UV=%UV_DIR%\uv.exe"
-set "PYTHON_DIR=%VENV%\python"
-set "CACHE=%VENV%\install-cache"
+set "PYTHON_DIR=%SHARED%\python"
+set "CACHE=%SHARED%\cache"
 set "PY=%VENV%\Scripts\python.exe"
 set "PAYLOAD=%~dp0runtime-files"
 if not exist "%PAYLOAD%\img2img-api.pyw" set "PAYLOAD=%~dp0"
 
 set "PY_VERSION=3.11.16"
-set "UV_VERSION=0.12.19"
-set "PIP_INSECURE=0"
+set "UV_SYSTEM_CERTS=false"
+set "BASE_PY=%PYTHON_DIR%\cpython-%PY_VERSION%-windows-x86_64-none\python.exe"
 
 set "UV_SHA256=6dbb02d79e419522f1c500f0adb1cddcff0cda7d59b0d66ea7f5e3b4a1b2f5f0"
 
 set "UV_URL=https://releases.astral.sh/github/uv/releases/download/%UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
 set "UV_URL2=https://github.com/astral-sh/uv/releases/download/%UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
 
-set "DOWNLOAD_DIR=%VENV%\tmp\install"
+set "DOWNLOAD_DIR=%RUNTIME%\tmp\install"
 set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
 set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
 set "VERSION_TMP=%VENV%\runtime_version.txt.new"
@@ -38,75 +49,102 @@ set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "UV_PYTHON_INSTALL_DIR=%PYTHON_DIR%"
 set "UV_CACHE_DIR=%CACHE%"
+set "UV_LINK_MODE=hardlink"
+set "UV_NO_CONFIG=1"
 set "UV_MANAGED_PYTHON=1"
 set "UV_NO_MODIFY_PATH=1"
 set "UV_PYTHON_INSTALL_BIN=0"
+set "UV_PYTHON_NO_REGISTRY=true"
+set "UV_PYTHON_INSTALL_REGISTRY=0"
 
 echo ==============================================
-echo Img2img helper - private Python runtime
+echo Img2img helper - shared Python runtime
+echo Script: %SCRIPT_VERSION%
 echo Installer revision: %INSTALLER_VERSION%
 echo Runtime: %VENV%
+echo Shared: %SHARED%
 echo CPython: %PY_VERSION% x64 via uv
 echo ==============================================
 echo.
-set "PYTHONNOUSERSITE=1"
-set "PYTHONHOME="
-set "PYTHONPATH="
-set "LOCK=%RUNTIME%\install.lock"
-set "LOCK_HELD=0"
 
 call :preflight
-if errorlevel 1 goto :failed
+if errorlevel 1 goto :blocked
 
 echo Connection mode for Python packages:
 echo   [1] Normal secure mode ^(recommended^)
-echo   [2] Kaspersky compatibility for official PyPI hosts
+echo   [2] Kaspersky compatibility ^(Windows trusted certificates^)
 echo   [3] Cancel
 echo.
 choice /C 123 /N /M "Choose 1, 2 or 3: "
-if errorlevel 3 goto :cancelled
-if errorlevel 2 set "PIP_INSECURE=1"
+if errorlevel 3 goto :blocked
+if errorlevel 2 set "UV_SYSTEM_CERTS=true"
 
-if not exist "%RUNTIME%" mkdir "%RUNTIME%" >nul 2>&1
-if not exist "%RUNTIME%" goto :failed
-mkdir "%LOCK%" >nul 2>&1
+echo.
+echo Preparing runtime folders...
+if not exist "%SHARED%" mkdir "%SHARED%" >nul 2>&1
+mkdir "%INSTALL_LOCK%" >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Another installer may be running.
-    echo If a previous installer was forcibly closed, remove this empty folder:
-    echo "%LOCK%"
-    goto :failed
+    echo [ERROR] SharedRuntime installation lock is occupied or inaccessible.
+    echo Close other installers. If an installer was forcibly closed, remove
+    echo "%INSTALL_LOCK%" only after all installations have stopped.
+    goto :blocked
 )
 set "LOCK_HELD=1"
+if not exist "%RUNTIME%" mkdir "%RUNTIME%"
+mkdir "%LOCAL_LOCK%" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Img2img helper installation lock is occupied or inaccessible.
+    echo "%LOCAL_LOCK%"
+    goto :blocked
+)
+set "LOCAL_LOCK_HELD=1"
+if exist "%LEGACY%" (
+    echo [ERROR] Previous migration backup exists: "%LEGACY%". Resolve it before retrying.
+    goto :blocked
+)
 call :check_server_not_running
-if errorlevel 1 goto :failed
-if not exist "%VENV%" mkdir "%VENV%" >nul 2>&1
-if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%" >nul 2>&1
+if errorlevel 1 goto :blocked
 if not exist "%DOWNLOAD_DIR%" mkdir "%DOWNLOAD_DIR%" >nul 2>&1
 if not exist "%DOWNLOAD_DIR%" goto :failed
-set "TEMP=%DOWNLOAD_DIR%"
-set "TMP=%DOWNLOAD_DIR%"
-if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
-if exist "%VENV%\runtime_version.txt" goto :failed
 
 call :ensure_uv
 if errorlevel 1 goto :failed
+
+if not exist "%VENV%" echo Fresh installation. No old environment to remove.
 call :ensure_python
 if errorlevel 1 goto :failed
-call :ensure_packages
-if errorlevel 1 goto :failed
+
+rem Recheck just before editing this environment (shared bootstrap may take time).
 call :check_server_not_running
 if errorlevel 1 goto :failed
+rem Do not allow a new JSX launch while updating the active environment.
+if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
+if exist "%VENV%\runtime_version.txt" goto :failed
+
+call :ensure_packages
+if errorlevel 1 goto :failed
+
+
 "%PY%" "%PAYLOAD%\install_runtime_files.py" "%PAYLOAD%" "%VENV%" "%~f0"
 if errorlevel 1 goto :failed
+
 call :create_launcher
 if errorlevel 1 goto :failed
+
 call :self_test
 if errorlevel 1 goto :failed
 
 > "%VERSION_TMP%" echo %SCRIPT_VERSION%
 move /y "%VERSION_TMP%" "%VENV%\runtime_version.txt" >nul 2>&1
-if errorlevel 1 goto :failed
+if errorlevel 1 (
+    echo [ERROR] Cannot write runtime_version.txt.
+    goto :failed
+)
+
+rem The new runtime is committed. Never roll back after deleting old files.
+call :remove_legacy
 call :cleanup
+call :release_lock
 
 echo.
 echo ==============================================
@@ -114,9 +152,15 @@ echo Installation complete.
 echo ==============================================
 echo Runtime: %VENV%
 echo.
-echo Copy only "Photoshop-files\img2img helper.jsx" into the Photoshop Presets\Scripts folder.
-echo Forge schemas: %VENV%\forge-schemas
-echo Then restart Photoshop.
+echo Photoshop folder should contain only:
+echo   img2img helper.jsx
+echo.
+echo Shared Python and package cache: %SHARED%
+echo Forge schemas: "%VENV%\forge-schemas"
+if exist "%LEGACY%" echo [WARN] Old environment could not be fully removed: "%LEGACY%"
+echo.
+echo Copy only "Photoshop-files\img2img helper.jsx" into the
+echo Photoshop Presets\Scripts folder, then restart Photoshop.
 echo.
 pause
 exit /b 0
@@ -145,19 +189,28 @@ if errorlevel 1 (
     echo [ERROR] tar.exe was not found. Modern Windows 10/11 includes it.
     exit /b 1
 )
-if not exist "%PAYLOAD%\img2img-api.pyw" exit /b 1
-if not exist "%PAYLOAD%\install_runtime_files.py" exit /b 1
+if not exist "%PAYLOAD%\img2img-api.pyw" (
+    echo [ERROR] Missing runtime-files\img2img-api.pyw. Extract the complete archive.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\forge-schemas\forge_model_hints.json" (
+    echo [ERROR] Missing runtime-files\forge-schemas\forge_model_hints.json.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\install_runtime_files.py" (
+    echo [ERROR] Missing runtime-files\install_runtime_files.py.
+    exit /b 1
+)
 if not exist "%PAYLOAD%\stop_server.ps1" (
     echo [ERROR] Missing runtime-files\stop_server.ps1. Extract the complete archive.
     exit /b 1
 )
-if not exist "%PAYLOAD%\forge-schemas\forge_model_hints.json" exit /b 1
 exit /b 0
 
 :ensure_uv
 set "UV_OK=0"
 if exist "%UV%" (
-    "%UV%" --version 2>nul | findstr /I /C:"uv %UV_VERSION%" >nul
+    "%UV%" --version 2>nul | findstr /B /L /C:"uv %UV_VERSION% " >nul
     if not errorlevel 1 set "UV_OK=1"
 )
 if "%UV_OK%"=="1" (
@@ -168,11 +221,18 @@ if "%UV_OK%"=="1" (
 echo.
 echo Installing verified uv %UV_VERSION%...
 if exist "%UV_STAGE%" rmdir /s /q "%UV_STAGE%" >nul 2>&1
+if not exist "%SHARED%\uv" mkdir "%SHARED%\uv"
 mkdir "%UV_STAGE%" >nul 2>&1
 if not exist "%UV_STAGE%" (
     echo [ERROR] Cannot create temporary uv folder.
     exit /b 1
 )
+
+rem Reuse uv from a trusted previous local installation, if the version matches.
+call :seed_uv "%VENV%\uv\uv.exe"
+if not errorlevel 1 goto :activate_uv
+call :seed_uv "%RUNTIME%\uv\uv.exe"
+if not errorlevel 1 goto :activate_uv
 
 call :download_verified "%UV_URL%" "%UV_URL2%" "%UV_ZIP_TMP%" "%UV_SHA256%" "uv"
 if errorlevel 1 exit /b 1
@@ -186,14 +246,15 @@ if not exist "%UV_STAGE%\uv.exe" (
     echo [ERROR] uv.exe was not found after extraction.
     exit /b 1
 )
-"%UV_STAGE%\uv.exe" --version 2>nul | findstr /I /C:"uv %UV_VERSION%" >nul
+"%UV_STAGE%\uv.exe" --version 2>nul | findstr /B /L /C:"uv %UV_VERSION% " >nul
 if errorlevel 1 (
     echo [ERROR] Extracted uv has an unexpected version.
     exit /b 1
 )
-if exist "%UV_DIR%" rmdir /s /q "%UV_DIR%" >nul 2>&1
+:activate_uv
 if exist "%UV_DIR%" (
-    echo [ERROR] Cannot replace the old uv folder.
+    echo [ERROR] Shared uv version folder exists but is invalid.
+    echo Repair or rename that folder when no installers are running.
     exit /b 1
 )
 move "%UV_STAGE%" "%UV_DIR%" >nul 2>&1
@@ -207,39 +268,69 @@ if not exist "%UV%" (
 )
 exit /b 0
 
+:seed_uv
+if not exist "%~1" exit /b 1
+"%~1" --version 2>nul | findstr /B /L /C:"uv %UV_VERSION% " >nul
+if errorlevel 1 exit /b 1
+copy /b /y "%~1" "%UV_STAGE%\uv.exe" >nul 2>&1
+if errorlevel 1 exit /b 1
+"%UV_STAGE%\uv.exe" --version 2>nul | findstr /B /L /C:"uv %UV_VERSION% " >nul
+if errorlevel 1 exit /b 1
+echo Reusing installed uv %UV_VERSION%.
+exit /b 0
+
 :ensure_python
 if exist "%PY%" if exist "%VENV%\Scripts\pythonw.exe" (
-    "%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
+    call :validate_python
     if not errorlevel 1 (
-        echo Existing private Python and venv OK.
+        echo Existing environment already uses shared Python. No venv migration needed.
         exit /b 0
     )
 )
-echo.
-echo Ensuring private CPython %PY_VERSION% inside venv...
+echo Ensuring shared CPython %PY_VERSION%...
 "%UV%" python install %PY_VERSION% --managed-python --no-bin
 if errorlevel 1 (
-    echo [ERROR] uv could not install CPython %PY_VERSION%.
+    echo [ERROR] uv could not install shared CPython %PY_VERSION%.
     exit /b 1
 )
+if not exist "%BASE_PY%" (
+    echo [ERROR] Expected managed Python was not found: "%BASE_PY%".
+    exit /b 1
+)
+"%BASE_PY%" -c "import sys,struct; assert sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8"
+if errorlevel 1 exit /b 1
 
-rem Preserve presets, settings, code, models and packages on repeated installs.
-rem The managed base Python is also inside venv; never clear this directory.
-"%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python --allow-existing
-if errorlevel 1 (
-    echo [ERROR] Failed to create or refresh the private virtual environment.
-    exit /b 1
+call :check_server_not_running
+if errorlevel 1 exit /b 1
+
+rem Build a fresh venv at its FINAL path; never relocate an installed venv.
+rem Keep the old venv during migration to preserve Forge schemas and allow rollback.
+if exist "%VENV%" (
+    "%BASE_PY%" -c "import os,stat,sys; from pathlib import Path; v=Path(sys.argv[2]); assert not (os.lstat(v).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT), 'Venv is a reparse point'; assert not Path(sys.argv[1]).resolve().is_relative_to(v.resolve()), 'Extract installer outside venv'" "%~f0" "%VENV%"
+    if errorlevel 1 exit /b 1
+    if /I "%~dp0"=="%VENV%\" (
+        echo [ERROR] Run the installer from an extracted archive, outside venv.
+        exit /b 1
+    )
+    if exist "%LEGACY%" (
+        echo [ERROR] A legacy backup already exists. Do not overwrite it.
+        echo Check the current venv or rename the old backup before retrying.
+        exit /b 1
+    )
+    move "%VENV%" "%LEGACY%" >nul 2>&1
+    if errorlevel 1 exit /b 1
+    set "MIGRATED=1"
+    echo Previous environment saved: "%LEGACY%"
 )
-if not exist "%PY%" (
-    echo [ERROR] Private Python was not created: "%PY%".
-    exit /b 1
-)
-"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%VENV%"
-if errorlevel 1 (
-    echo [ERROR] Private Python validation failed.
-    exit /b 1
-)
-exit /b 0
+"%UV%" venv "%VENV%" --python "%BASE_PY%" --managed-python
+if errorlevel 1 exit /b 1
+if not exist "%VENV%\Scripts\pythonw.exe" exit /b 1
+call :validate_python
+exit /b %errorlevel%
+
+:validate_python
+"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); v=os.path.normcase(os.path.realpath(sys.argv[2])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root and os.path.normcase(os.path.realpath(sys.prefix))==v and p!=v and 'include-system-site-packages = false' in open(os.path.join(v,'pyvenv.cfg'),encoding='utf-8').read().lower()); raise SystemExit(0 if ok else 1)" "%PYTHON_DIR%" "%VENV%" >nul 2>&1
+exit /b %errorlevel%
 
 :check_server_not_running
 rem Ask only the verified private server to stop; never kill a process.
@@ -265,25 +356,8 @@ call :check_server_not_running
 if errorlevel 1 exit /b 1
 echo.
 echo Installing pinned binary packages into the private venv...
-if "%PIP_INSECURE%"=="1" (
-    "%UV%" pip install --python "%PY%" --upgrade --no-build "Pillow==11.1.0" "requests==2.32.3" "websocket-client==1.8.0" "pymorphy3==2.0.3" --allow-insecure-host pypi.org --allow-insecure-host files.pythonhosted.org
-) else (
-    "%UV%" pip install --python "%PY%" --upgrade --no-build "Pillow==11.1.0" "requests==2.32.3" "websocket-client==1.8.0" "pymorphy3==2.0.3"
-)
-if errorlevel 1 (
-    if "%PIP_INSECURE%"=="1" (
-        echo [ERROR] Python package installation failed.
-        exit /b 1
-    )
-    echo.
-    echo Package installation failed. If Kaspersky intercepts HTTPS, retry PyPI only without certificate verification.
-    echo   [1] Retry in Kaspersky compatibility mode
-    echo   [2] Cancel
-    choice /C 12 /N /M "Choose 1 or 2: "
-    if errorlevel 2 exit /b 1
-    set "PIP_INSECURE=1"
-    goto :install_packages
-)
+"%UV%" pip install --python "%PY%" --upgrade --no-build "Pillow==11.1.0" "requests==2.32.3" "websocket-client==1.8.0" "pymorphy3==2.0.3"
+if errorlevel 1 exit /b 1
 
 "%UV%" pip check --python "%PY%"
 if errorlevel 1 (
@@ -316,6 +390,8 @@ echo Creating private runtime launcher...
 >>"%LAUNCHER_TMP%" echo server = root ^& "\img2img-api.pyw"
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists^(py^) Then WScript.Quit 3
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists^(server^) Then WScript.Quit 4
+>>"%LAUNCHER_TMP%" echo If fso.FolderExists^(fso.GetParentFolderName^(root^) ^& "\install.lock"^) Then WScript.Quit 6
+>>"%LAUNCHER_TMP%" echo If Not fso.FileExists^(root ^& "\runtime_version.txt"^) Then WScript.Quit 7
 >>"%LAUNCHER_TMP%" echo sh.CurrentDirectory = fso.GetParentFolderName^(server^)
 >>"%LAUNCHER_TMP%" echo sh.Environment^("PROCESS"^)^("PYTHONUTF8"^) = "1"
 >>"%LAUNCHER_TMP%" echo sh.Environment^("PROCESS"^)^("PYTHONIOENCODING"^) = "utf-8"
@@ -402,26 +478,63 @@ if /I "!VH_ACTUAL!"=="%~2" (
 )
 endlocal & exit /b 1
 
+:remove_legacy
+if not "%MIGRATED%"=="1" exit /b 0
+if not exist "%LEGACY%" exit /b 0
+echo Removing old environment: "%LEGACY%"
+rem Do not follow a reparse point at the root or delete the installer source.
+"%BASE_PY%" -c "import os,sys,stat,shutil; p=os.path.abspath(sys.argv[1]); source=os.path.normcase(os.path.realpath(sys.argv[2])); root=os.path.normcase(os.path.realpath(p)); assert not (os.lstat(p).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT), 'Legacy root is a reparse point'; assert not (source==root or source.startswith(root+os.sep)), 'Installer is inside the old environment'; shutil.rmtree(p)" "%LEGACY%" "%~f0"
+if errorlevel 1 (
+    echo [WARN] Could not fully remove "%LEGACY%". The new runtime is installed.
+    exit /b 0
+)
+echo Old environment removed: "%LEGACY%"
+exit /b 0
+
 :cleanup
-if not "%LOCK_HELD%"=="1" exit /b 0
-if exist "%CACHE%" rmdir /s /q "%CACHE%" >nul 2>&1
 if exist "%UV_STAGE%" rmdir /s /q "%UV_STAGE%" >nul 2>&1
-if exist "%DOWNLOAD_DIR%" rmdir /s /q "%DOWNLOAD_DIR%" >nul 2>&1
+if exist "%UV_ZIP_TMP%" del /f /q "%UV_ZIP_TMP%" >nul 2>&1
 if exist "%LAUNCHER_TMP%" del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 if exist "%VERSION_TMP%" del /f /q "%VERSION_TMP%" >nul 2>&1
-if exist "%LOCK%" rmdir "%LOCK%" >nul 2>&1
+if exist "%DOWNLOAD_DIR%" rmdir "%DOWNLOAD_DIR%" >nul 2>&1
+exit /b 0
+
+:release_lock
+if "%LOCAL_LOCK_HELD%"=="1" rmdir "%LOCAL_LOCK%" >nul 2>&1
+if "%LOCK_HELD%"=="1" rmdir "%INSTALL_LOCK%" >nul 2>&1
 set "LOCK_HELD=0"
 exit /b 0
 
-:failed
-call :cleanup
-echo.
-echo ==============================================
-echo Installation failed. See the message above.
-echo ==============================================
-pause
+:rollback
+if not "%MIGRATED%"=="1" exit /b 0
+rem Only the new, incomplete environment is moved aside. Never erase the old one.
+set "FAILED_VENV=%RUNTIME%\venv.failed.%RANDOM%.%RANDOM%"
+if exist "%VENV%" (
+    move "%VENV%" "%FAILED_VENV%" >nul 2>&1
+    if errorlevel 1 goto :rollback_error
+)
+move "%LEGACY%" "%VENV%" >nul 2>&1
+if errorlevel 1 goto :rollback_error
+echo Previous environment restored: "%VENV%"
+exit /b 0
+:rollback_error
+echo [ERROR] Automatic rollback failed. Previous files are preserved at "%LEGACY%".
+echo Restore that folder to "%VENV%" after stopping all Img2img helper processes.
 exit /b 1
 
-:cancelled
-echo Installation cancelled.
+
+:failed
+call :cleanup
+call :rollback
+:blocked
+call :release_lock
+echo.
+echo ==============================================
+echo Installation failed or was cancelled.
+echo ==============================================
+echo Shared Python and cached packages are retained.
+echo If the server is busy, finish the operation and retry.
+echo For Kaspersky HTTPS issues, use connection mode 2 (Windows trusted certificates).
+echo.
+pause
 exit /b 1

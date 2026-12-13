@@ -33,7 +33,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.272",
+	VER = "0.273",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",

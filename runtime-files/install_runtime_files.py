@@ -168,11 +168,30 @@ def migrate_runtime_data(root):
     save_map(marker, {'completed': True})
 
 
+def restore_legacy_venv(root):
+    legacy = root.parent / 'venv.legacy'
+    if not legacy.is_dir():
+        return
+    for name in (*PERSISTENT_DATA, MANIFEST, IMPORTS, DATA_MIGRATION, 'img2img-api.log'):
+        source = legacy / name
+        if source.is_file():
+            copy_checked(source, root / name)
+    for name in (SCHEMA_FOLDER, 'forge-schema-backups'):
+        folder = legacy / name
+        if folder.is_dir():
+            for source in folder.rglob('*'):
+                if source.is_file():
+                    relative_path = source.relative_to(legacy)
+                    copy_checked(source, root / relative_path)
+    print(f'Preserved Forge schemas and runtime preferences from: {legacy}')
+
+
 def install(payload, root, installer):
     for name in FILES + SUPPORT_FILES:
         if not (payload / name).is_file():
             raise FileNotFoundError(payload / name)
     root.mkdir(parents=True, exist_ok=True)
+    restore_legacy_venv(root)
     install_defaults(payload, root)
     migrate_runtime_data(root)
     for name in FILES + SUPPORT_FILES:

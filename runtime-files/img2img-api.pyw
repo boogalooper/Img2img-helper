@@ -47,7 +47,7 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.272"
+VERSION = "0.273"
 API_BUILD_ID = "0.272-runtime"
 
 # Общая идентичность приложения и служебных путей.
