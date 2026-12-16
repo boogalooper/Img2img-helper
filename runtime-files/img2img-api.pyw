@@ -8,6 +8,7 @@ Forge Neo с интерфейсами, описанными поставляем
 from __future__ import annotations
 
 import base64
+import binascii
 from collections import OrderedDict
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -47,8 +48,8 @@ DEFAULT_COMFY_HOST = "127.0.0.1"
 API_RECEIVE_PORT = 6380   # На этом порту Python принимает команды JSX.
 API_REPLY_PORT = 6381     # На этот порт Python отправляет ответы JSX.
 API_PROTOCOL = 3
-VERSION = "0.273"
-API_BUILD_ID = "0.272-runtime"
+VERSION = "0.277"
+API_BUILD_ID = "0.277-runtime"
 
 # Общая идентичность приложения и служебных путей.
 APP = {
@@ -396,10 +397,6 @@ def prepare_optional_modules() -> None:
         touch_activity()
 
 
-def now_timestamp() -> str:
-    return time.strftime("%Y%m%d-%H%M%S")
-
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -426,14 +423,14 @@ def json_dumps(value: Any) -> str:
 
 
 def api_json_dumps(value: Any) -> str:
-    """ASCII-only JSON для Socket/eval JSON-стека ExtendScript.
+    """ASCII-only JSON для Socket JSON-стека ExtendScript.
 
     ensure_ascii=True экранирует не только U+2028/U+2029, но и NEL U+0085,
     нестандартные пробелы, emoji и любые другие Unicode-символы, которые
-    отдельные версии ExtendScript могут неверно обработать внутри readln/eval.
+    отдельные версии ExtendScript могут неверно обработать внутри readln.
     """
 
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
 def format_http_error_body(raw_body: str, limit: int = 12000) -> str:
@@ -493,7 +490,7 @@ TRANSLATION_FAILED_UNTIL: Dict[str, float] = {}
 TRANSLATION_ACTIVE_LOCK = threading.Lock()
 TRANSLATION_ACTIVE_REQUEST_ID = ""
 TRANSLATION_ACTIVE_CANCEL_EVENT: Optional[threading.Event] = None
-TRANSLATION_CANCELLED_REQUESTS: set[str] = set()
+TRANSLATION_CANCELLED_REQUESTS: OrderedDict[str, float] = OrderedDict()
 
 
 def _set_active_translation(request_id: str, cancel_event: Optional[threading.Event]) -> None:
@@ -502,7 +499,7 @@ def _set_active_translation(request_id: str, cancel_event: Optional[threading.Ev
     with TRANSLATION_ACTIVE_LOCK:
         TRANSLATION_ACTIVE_REQUEST_ID = normalized if cancel_event is not None else ""
         TRANSLATION_ACTIVE_CANCEL_EVENT = cancel_event
-        if cancel_event is not None and normalized in TRANSLATION_CANCELLED_REQUESTS:
+        if cancel_event is not None and TRANSLATION_CANCELLED_REQUESTS.pop(normalized, 0.0) > time.monotonic():
             cancel_event.set()
 
 
@@ -516,7 +513,7 @@ def _clear_active_translation(request_id: str, cancel_event: threading.Event) ->
         ):
             TRANSLATION_ACTIVE_REQUEST_ID = ""
             TRANSLATION_ACTIVE_CANCEL_EVENT = None
-        TRANSLATION_CANCELLED_REQUESTS.discard(normalized)
+        TRANSLATION_CANCELLED_REQUESTS.pop(normalized, None)
 
 
 def cancel_translation_request(request_id: str) -> bool:
@@ -526,7 +523,10 @@ def cancel_translation_request(request_id: str) -> bool:
     with TRANSLATION_ACTIVE_LOCK:
         # Remember an early ESC even if the translate command has not reached
         # _set_active_translation() yet; handle_client commands run concurrently.
-        TRANSLATION_CANCELLED_REQUESTS.add(normalized)
+        TRANSLATION_CANCELLED_REQUESTS[normalized] = time.monotonic() + 30.0
+        TRANSLATION_CANCELLED_REQUESTS.move_to_end(normalized)
+        while len(TRANSLATION_CANCELLED_REQUESTS) > 64:
+            TRANSLATION_CANCELLED_REQUESTS.popitem(last=False)
         if (
             TRANSLATION_ACTIVE_REQUEST_ID == normalized
             and TRANSLATION_ACTIVE_CANCEL_EVENT is not None
@@ -1534,17 +1534,26 @@ def cleanup_stale_comfy_outputs(output_folder: Optional[Path]) -> None:
     try:
         for child in base.rglob("*"):
             try:
-                if child.is_file() and child.stat().st_mtime < threshold:
+                relative = child.relative_to(base)
+                if (any(re.match(r"^unified_\d+_\d+", part) for part in relative.parts)
+                        and child.is_file() and child.stat().st_mtime < threshold):
                     child.unlink(missing_ok=True)
             except OSError:
                 LOGGER.warning("Could not inspect or delete old ComfyUI output file: %s", child)
         for child in sorted((item for item in base.rglob("*") if item.is_dir()), key=lambda item: len(item.parts), reverse=True):
             try:
-                child.rmdir()
+                if any(re.match(r"^unified_\d+_\d+", part) for part in child.relative_to(base).parts):
+                    child.rmdir()
             except OSError:
                 pass
     except OSError:
         LOGGER.warning("Could not inspect ComfyUI helper output folder: %s", base)
+
+
+def _matches_output_prefix(relative: Path, prefix: str) -> bool:
+    # IDs end in a variable-length integer. Request 12 must not match 123.
+    return any(part.startswith(prefix) and not part[len(prefix):len(prefix)+1].isdigit()
+               for part in relative.parts)
 
 
 def _comfy_request_output_path(
@@ -1562,7 +1571,7 @@ def _comfy_request_output_path(
         relative = resolved.relative_to(base)
     except (OSError, ValueError):
         return None
-    if not any(str(part).startswith(prefix) for part in relative.parts):
+    if not _matches_output_prefix(relative, prefix):
         return None
     return resolved
 
@@ -1587,26 +1596,37 @@ def cleanup_comfy_request_outputs(
         else None
     )
     try:
-        for target in base.rglob("*"):
-            try:
-                resolved = target.resolve()
-                if not resolved.is_file() or (resolved.parent != base and base not in resolved.parents):
+        # Skip unrelated outputs before resolving paths or opening file handles.
+        for folder, _, filenames in os.walk(base, topdown=False):
+            parent = Path(folder)
+            relative = parent.relative_to(base)
+            owned = _matches_output_prefix(relative, prefix)
+            for name in filenames:
+                if not owned and not (name.startswith(prefix) and _matches_output_prefix(Path(name), prefix)):
                     continue
-                relative = resolved.relative_to(base)
-                if not any(str(part).startswith(prefix) for part in relative.parts):
-                    continue
-                if preserved is not None and resolved == preserved:
-                    continue
-                resolved.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                LOGGER.warning("Could not delete ComfyUI generated output: %s", target)
-        for child in sorted((item for item in base.rglob("*") if item.is_dir()), key=lambda item: len(item.parts), reverse=True):
-            try:
-                child.rmdir()
-            except OSError:
-                pass
+                target = parent / name
+                try:
+                    resolved = target.resolve()
+                    if resolved == preserved or not resolved.is_relative_to(base):
+                        continue
+                    if not _matches_output_prefix(resolved.relative_to(base), prefix):
+                        continue
+                    target.unlink(missing_ok=True)
+                except (OSError, ValueError, RuntimeError):
+                    LOGGER.warning("Could not delete ComfyUI generated output: %s", target)
+            if owned and parent != base:
+                try:
+                    if parent.resolve().is_relative_to(base):
+                        parent.rmdir()
+                except (OSError, RuntimeError):
+                    pass
     except OSError:
         LOGGER.warning("Could not clean ComfyUI output for request %s", request_id)
+
+
+_HELPER_UPLOAD = re.compile(
+    r"^(?:IMG2IMG|INPAINT_MASK|input|mask|blank|reference_\d+)_unified_\d+_\d+\.[^.]+$", re.I
+)
 
 
 def cleanup_stale_comfy_uploads(input_folder: Path) -> None:
@@ -1616,7 +1636,7 @@ def cleanup_stale_comfy_uploads(input_folder: Path) -> None:
     threshold = time.time() - TEMP_MAX_AGE_SECONDS
     for child in base.iterdir():
         try:
-            if child.is_file() and child.stat().st_mtime < threshold:
+            if _HELPER_UPLOAD.fullmatch(child.name) and child.is_file() and child.stat().st_mtime < threshold:
                 child.unlink(missing_ok=True)
         except OSError:
             LOGGER.warning("Could not delete old ComfyUI input file: %s", child)
@@ -1632,9 +1652,9 @@ def cleanup_uploaded_images(input_folder: Optional[Path], images: Sequence[Dict[
             continue
         name = str(image.get("name") or "")
         subfolder = str(image.get("subfolder") or "").replace("\\", "/").strip("/")
-        if not name or subfolder != UPLOAD_SUBFOLDER:
+        if not _HELPER_UPLOAD.fullmatch(name) or subfolder != UPLOAD_SUBFOLDER:
             continue
-        target = (base / name).resolve()
+        target = base / name
         try:
             if target.parent != base:
                 continue
@@ -5481,12 +5501,13 @@ def _forge_catalog_current_from_options(options: Dict[str, Any]) -> Dict[str, An
     }
 
 
-def _update_forge_catalog_current(options: Dict[str, Any]) -> None:
+def _update_forge_catalog_current(options: Dict[str, Any], server_key=None) -> None:
     if not isinstance(options, dict):
         return
     current = _forge_catalog_current_from_options(options)
     with FORGE_CATALOG_CACHE_LOCK:
-        FORGE_CATALOG_CACHE["current"] = current
+        if FORGE_CATALOG_CACHE_SERVER == (server_key or _forge_catalog_server_key()):
+            FORGE_CATALOG_CACHE["current"] = current
 
 
 def _update_forge_catalog_current_overrides(overrides: Dict[str, Any]) -> None:
@@ -5494,6 +5515,8 @@ def _update_forge_catalog_current_overrides(overrides: Dict[str, Any]) -> None:
     if not isinstance(overrides, dict):
         return
     with FORGE_CATALOG_CACHE_LOCK:
+        if FORGE_CATALOG_CACHE_SERVER != _forge_catalog_server_key():
+            return
         current = FORGE_CATALOG_CACHE.get("current")
         current = copy.deepcopy(current) if isinstance(current, dict) else {
             "checkpoint": "",
@@ -5653,17 +5676,19 @@ def forge_catalog(
             FORGE_CATALOG_CACHE.clear()
             FORGE_CATALOG_CACHE_SERVER = server_key
 
-        if not requested:
-            snapshot = copy.deepcopy(FORGE_CATALOG_CACHE)
-            return _forge_catalog_with_model_hints(snapshot, schema_folder)
-
         refresh_sources = set(requested) if force else {
             source for source in requested if source not in FORGE_CATALOG_CACHE
         }
         needs_options = bool(requested.intersection({"checkpoints", "modules"})) and (
             force or "current" not in FORGE_CATALOG_CACHE
         )
-        base_snapshot = copy.deepcopy(FORGE_CATALOG_CACHE)
+        # Cache entries are replaced, never edited in place. Copy the selected
+        # entries once outside the lock when preparing the public result.
+        fields = requested | {"current"} if requested else set(FORGE_CATALOG_CACHE)
+        base_snapshot = {k: v for k, v in FORGE_CATALOG_CACHE.items() if k in fields}
+
+    if not refresh_sources and not needs_options:
+        return _forge_catalog_with_model_hints(base_snapshot, schema_folder)
 
     client = current_forge_client()
     updates: Dict[str, Any] = {}
@@ -5697,7 +5722,7 @@ def forge_catalog(
     with FORGE_CATALOG_CACHE_LOCK:
         if FORGE_CATALOG_CACHE_SERVER == server_key:
             FORGE_CATALOG_CACHE.update(updates)
-            snapshot = copy.deepcopy(FORGE_CATALOG_CACHE)
+            snapshot = {k: v for k, v in FORGE_CATALOG_CACHE.items() if k in fields}
         else:
             # Runtime changed while the old endpoint was answering. Return a
             # coherent result to the in-flight request without contaminating the
@@ -5845,10 +5870,14 @@ def _forge_reference_data_url(path: Path) -> str:
 
 def _decode_forge_image(value: Any, destination_without_suffix: Path) -> Path:
     raw_value = str(value or "")
-    if "," in raw_value and raw_value.lower().startswith("data:"):
-        raw_value = raw_value.split(",", 1)[1]
+    if raw_value[:5].lower() == "data:":
+        raw_value = raw_value.partition(",")[2]
     try:
-        content = base64.b64decode(re.sub(r"\s+", "", raw_value), validate=True)
+        # Standard Forge output has no whitespace. Only scan wrapped base64 on failure.
+        try:
+            content = base64.b64decode(raw_value, validate=True)
+        except (binascii.Error, ValueError):
+            content = base64.b64decode(re.sub(r"\s+", "", raw_value), validate=True)
     except Exception as exc:
         raise UserVisibleError(
             "Forge Neo returned an invalid base64 image.",
@@ -6395,6 +6424,11 @@ def _forge_runtime_control_catalog(
         str(source) for source in (extra_sources or [])
         if str(source) in FORGE_CATALOG_SOURCES
     )
+    # Requirements may refer to a fixed scheduler not exposed as a UI control.
+    requirements = schema.get("requirements")
+    if isinstance(requirements, dict):
+        sources.update(k for k, v in requirements.items()
+                       if k in FORGE_CATALOG_SOURCES and isinstance(v, list) and v)
     return forge_catalog(sorted(sources), force=False) if sources else {}
 
 
@@ -7151,7 +7185,7 @@ def _run_forge_generation(task: Dict[str, Any], request_id: str) -> None:
     encoded_image = _forge_response_image(result, response_keys)
     if not encoded_image:
         raise UserVisibleError("Forge Neo did not return an image.")
-    destination_base = output_dir / f"{now_timestamp()}-{safe_filename(schema.get('label') or schema_id)}"
+    destination_base = output_dir / safe_filename(request_id)
     destination = _decode_forge_image(encoded_image, destination_base)
     if message.get("tag_srgb"):
         if destination.suffix.lower() == ".webp":
@@ -7315,15 +7349,17 @@ def generation_context(task: Dict[str, Any], backend: str):
     task["request_id"] = request_id
     REQUEST_CONTEXT.runtime = task.get("_runtime") or runtime_snapshot()
     job = GenerationJob(request_id, backend, runtime_config())
-    source_message = task.get("message") or {}
+    source_message = task["message"] if isinstance(task.get("message"), dict) else {}
     if backend == "comfy" and job.runtime.comfy_input_folder:
-        base = (job.runtime.comfy_input_folder / UPLOAD_SUBFOLDER).resolve()
+        base = job.runtime.comfy_input_folder / UPLOAD_SUBFOLDER
         for key, name in (("input", f"IMG2IMG_{request_id}.jpg"), ("mask", f"INPAINT_MASK_{request_id}.png")):
             try:
-                source = Path(str(source_message.get(key) or "")).resolve()
-                if source.parent == base and source.name == name:
+                if not source_message.get(key):
+                    continue
+                source = Path(str(source_message[key])).resolve()
+                if source.name == name and source.parent == base.resolve():
                     job.direct_inputs.append(source)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
     job.submission_done.set()
     with GENERATION_SUBMIT_LOCK:
@@ -7406,7 +7442,7 @@ REPLY_LOCK = threading.Lock()
 
 
 # Ответы отправляются на отдельный listener JSX. ASCII-only JSON нужен из-за
-# ограничений ExtendScript Socket/eval при Unicode control characters.
+# ограничений ExtendScript Socket при Unicode control characters.
 def send_data_to_jsx(message: Dict[str, Any], retries: int = 20) -> bool:
     """Отправляет один ASCII-only JSON-ответ локальному JSX listener."""
 
@@ -7414,7 +7450,11 @@ def send_data_to_jsx(message: Dict[str, Any], retries: int = 20) -> bool:
         payload = (api_json_dumps(message) + "\n").encode("ascii")
     except Exception:
         log_exception("Could not serialize the JSX response")
-        return False
+        # Never leave Photoshop waiting for a full generation timeout.
+        payload = (api_json_dumps({
+            "protocol": API_PROTOCOL, "request_id": str(message.get("request_id") or ""),
+            "type": "error", "message": "Python could not serialize the response. See img2img-api.log.",
+        }) + "\n").encode("ascii")
 
     LOGGER.info(
         "JSX response: type=%s request=%s bytes=%s transport=socket ascii=true",
@@ -7952,6 +7992,9 @@ def save_forge_schema_values(
 GENERATION_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 GENERATION_SUBMIT_LOCK = threading.RLock()
 CANCELLED_REQUESTS: set[str] = set()
+# API client threads can receive Esc before the generation thread reserves
+# the queue. Keep only recent IDs, under GENERATION_SUBMIT_LOCK.
+EARLY_CANCELS: OrderedDict[str, float] = OrderedDict()
 CANCELLED_REQUESTS_LOCK = threading.Lock()
 WORKER_STOP = threading.Event()
 API_REQUEST_GATE = threading.RLock()
@@ -8121,6 +8164,20 @@ def cleanup_deferred_comfy_temp(request_id: str) -> None:
         removed,
         len(files),
     )
+
+
+def cancel_by_id(target: str) -> bool:
+    with GENERATION_SUBMIT_LOCK:
+        if not target:
+            return False
+        if target != (GENERATION.request_id or GENERATION.queued_request_id):
+            EARLY_CANCELS[target] = time.monotonic() + 30.0
+            EARLY_CANCELS.move_to_end(target)
+            while len(EARLY_CANCELS) > 64:
+                EARLY_CANCELS.popitem(last=False)
+            return False
+        cancel_current_generation(target, interrupt_backend=True)
+        return True
 
 
 def mark_request_cancelled(request_id: Optional[str]) -> str:
@@ -8555,7 +8612,9 @@ def stage_comfy_image(
         try:
             base.mkdir(parents=True, exist_ok=True)
             resolved_source = source.resolve()
-            if resolved_source.parent == base:
+            # A user reference can already be in this directory. Always stage
+            # a private copy for references so cleanup cannot unlink the source.
+            if resolved_source.parent == base and not remote_name.startswith("reference_"):
                 return {
                     "name": resolved_source.name,
                     "subfolder": UPLOAD_SUBFOLDER,
@@ -9018,9 +9077,8 @@ def _run_comfy_generation(task: Dict[str, Any], request_id: str) -> None:
             else HISTORY_PREPARE_POLL_INTERVAL
         )
     else:
-        # Reuse the request-aware cancellation path: it removes a pending prompt
-        # from the queue and interrupts only this prompt when it is already running.
-        cancel_current_generation(request_id)
+        # generation_context cancels the submitted prompt in finally. Marking it
+        # cancelled here would suppress the timeout reply as a user Esc.
         raise UserVisibleError("Timed out while waiting for ComfyUI generation.")
 
     if not history_entry:
@@ -9028,7 +9086,7 @@ def _run_comfy_generation(task: Dict[str, Any], request_id: str) -> None:
 
     image_info = select_output_image(history_entry, analysis["bindings"]["output_image"])
     output_format = normalize_output_format(message.get("output_format"))
-    destination = output_dir / f"{now_timestamp()}-{safe_filename(workflow_file.name)}.{output_format}"
+    destination = output_dir / f"{safe_filename(request_id)}.{output_format}"
     destination = client.download_image_for_photoshop(
         image_info,
         destination,
@@ -9207,7 +9265,7 @@ def _probe_forge_full(host: str, port: int) -> Dict[str, Any]:
                 if FORGE_CATALOG_CACHE_SERVER != server_key:
                     FORGE_CATALOG_CACHE.clear()
                     FORGE_CATALOG_CACHE_SERVER = server_key
-            _update_forge_catalog_current(options)
+            _update_forge_catalog_current(options, server_key)
         return _backend_probe_result(available=is_forge_neo, details=details)
     except UserVisibleError:
         return _backend_probe_result(available=False)
@@ -9774,8 +9832,14 @@ def _apply_handshake_locked(message: Dict[str, Any]) -> Dict[str, Any]:
     }
     try:
         temp = RUNTIME_FILE.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(runtime_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, RUNTIME_FILE)
+        content = json.dumps(runtime_data, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            unchanged = RUNTIME_FILE.read_bytes() == content
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            temp.write_bytes(content)
+            os.replace(temp, RUNTIME_FILE)
     except OSError:
         LOGGER.warning("Could not write runtime.json")
     return {
@@ -9873,7 +9937,11 @@ def handle_command(command: Dict[str, Any]) -> None:
             answer(UPDATES.acknowledge(str(message.get("version") or "")), request_id)
             return
 
-        REQUEST_CONTEXT.runtime = runtime_snapshot()
+        # ACK, cancel and translations do not need a backend snapshot. Never
+        # let an unrelated network probe delay them or the second listener.
+        if command_type in {"workflow_list", "workflow_get", "workflow_reinitialize",
+                            "workflow_save_values", "forge_schema_save_values", "forge_catalog"}:
+            REQUEST_CONTEXT.runtime = runtime_snapshot()
 
         if command_type == "probe_backends":
             # Ручная проверка сбрасывает Forge-каталог и capability cache, чтобы
@@ -10011,12 +10079,13 @@ def handle_command(command: Dict[str, Any]) -> None:
             answer(translated, request_id)
             return
 
-        if command_type == "cancel_translation":
+        if command_type in {"cancel_translation", "interrupt_translation"}:
             target_id = str(message.get("request_id") or "")
             if not target_id:
                 raise UserVisibleError("Translation cancellation requires a request ID.")
             accepted = cancel_translation_request(target_id)
-            answer({"accepted": accepted, "state": "cancelling" if accepted else "idle"}, request_id)
+            if command_type == "cancel_translation":
+                answer({"accepted": accepted, "state": "cancelling" if accepted else "idle"}, request_id)
             return
 
         if command_type in {"generate", "forge_generate"}:
@@ -10028,8 +10097,12 @@ def handle_command(command: Dict[str, Any]) -> None:
             # Проверка и постановка должны быть атомарными: handle_client работает
             # в отдельных потоках, и два почти одновременных запроса не должны
             # пройти проверку GENERATION_QUEUE.empty() одновременно.
+            if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", request_id):
+                raise UserVisibleError("Invalid generation request ID.")
+            if not isinstance(command.get("message"), dict):
+                raise UserVisibleError("Invalid generation payload.")
+            snapshot = runtime_snapshot()
             with GENERATION_SUBMIT_LOCK:
-                snapshot = runtime_snapshot()
                 if not GENERATION.active and not GENERATION.queued:
                     ensure_backend_released("forge" if command_type == "forge_generate" else "comfy", snapshot)
                 if (
@@ -10050,6 +10123,10 @@ def handle_command(command: Dict[str, Any]) -> None:
                 # между приёмом команды и началом run_generation больше нет окна.
                 GENERATION.queued = True
                 GENERATION.queued_request_id = str(request_id or "")
+                if EARLY_CANCELS.pop(request_id, 0.0) > time.monotonic():
+                    # Let the worker release direct Comfy inputs without submitting.
+                    mark_request_cancelled(request_id)
+                    GENERATION.cancel_event.set()
                 GENERATION_QUEUE.put(command)
                 BACKEND_MONITOR_WAKE.set()
             # Первый ответ придёт из worker после успешного POST /prompt.
@@ -10059,8 +10136,9 @@ def handle_command(command: Dict[str, Any]) -> None:
             # ACK нужен для двухстадийного listener-протокола. Отвечать на него
             # не требуется: JSX сразу открывает listener финальной стадии.
             ack_request_id = str(request_id or message.get("request_id") or "")
-            if not GENERATION.request_id or not ack_request_id or ack_request_id == GENERATION.request_id:
-                GENERATION.ack_event.set()
+            with GENERATION_SUBMIT_LOCK:
+                if ack_request_id and ack_request_id == GENERATION.request_id:
+                    GENERATION.ack_event.set()
             return
 
         if command_type == "cleanup_comfy_temp":
@@ -10074,13 +10152,13 @@ def handle_command(command: Dict[str, Any]) -> None:
             target_id = str(message.get("request_id") or "")
             if not target_id:
                 raise UserVisibleError("Cancellation requires a generation request ID.")
-            cancel_current_generation(target_id, interrupt_backend=True)
-            answer({"accepted": True, "state": "cancelling"}, request_id)
+            accepted = cancel_by_id(target_id)
+            answer({"accepted": accepted, "state": "cancelling" if accepted else "not_active"}, request_id)
             return
 
         if command_type == "interrupt":
             interrupt_request_id = str(message.get("request_id") or request_id or "")
-            cancel_current_generation(interrupt_request_id, interrupt_backend=True)
+            cancel_by_id(interrupt_request_id)
             # interrupt отправляется без listener: ответ не требуется.
             return
 
@@ -10095,11 +10173,14 @@ def handle_command(command: Dict[str, Any]) -> None:
 
 def receive_json_message(client_socket: socket.socket) -> Dict[str, Any]:
     # Незавершённая запись/оборванный запускатель не оставляет вечный recv().
-    client_socket.settimeout(API_MESSAGE_RECEIVE_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + API_MESSAGE_RECEIVE_TIMEOUT_SECONDS
     chunks: List[bytes] = []
     total = 0
-    client_socket.settimeout(5.0)
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Incomplete local API message")
+        client_socket.settimeout(remaining)
         chunk = client_socket.recv(65536)
         if not chunk:
             break
@@ -10141,10 +10222,10 @@ def handle_client(client_socket: socket.socket) -> None:
         # в listener следующего запуска Photoshop.
         LOGGER.info("Incomplete local API request timed out")
     except UserVisibleError as exc:
-        error_answer(exc)
+        # No request ID was decoded. An anonymous reply could reach another listener.
+        LOGGER.warning("Invalid local API request: %s", exc)
     except Exception:
         log_exception("TCP client handling error")
-        error_answer("Photoshop local connection to Python failed.")
     finally:
         if update_request_started:
             UPDATES.request_finished()
@@ -10217,29 +10298,33 @@ def start_backend_monitor() -> None:
 
 def idle_watcher() -> None:
     while not WORKER_STOP.wait(5.0):
-        with LAST_ACTIVITY_LOCK:
-            idle = time.monotonic() - LAST_ACTIVITY
-        if (
-            RUNTIME.idle_timeout_seconds > 0
-            and idle > RUNTIME.idle_timeout_seconds
-            and not UPDATES.has_active_requests()
-            and not GENERATION.active
-            and not GENERATION.queued
-            and GENERATION_QUEUE.empty()
-            and not forge_post_in_progress()
-            and not OPTIONAL_MODULES_ACTIVE.is_set()
-            and not any(not job.confirmed for job in list(PENDING_CANCELLATIONS.values()))
-        ):
-            LOGGER.info("Shutting down after %.0f seconds of inactivity", idle)
-            WORKER_STOP.set()
-            BACKEND_MONITOR_WAKE.set()
-            # Пустое подключение будит accept().
-            try:
-                with socket.create_connection((API_HOST, API_RECEIVE_PORT), timeout=1):
-                    pass
-            except OSError:
+        # Serialize the final idle decision with client admission.
+        with API_REQUEST_GATE, GENERATION_SUBMIT_LOCK:
+            with LAST_ACTIVITY_LOCK:
+                idle = time.monotonic() - LAST_ACTIVITY
+            if (
+                RUNTIME.idle_timeout_seconds > 0
+                and idle > RUNTIME.idle_timeout_seconds
+                and not UPDATES.has_active_requests()
+                and not GENERATION.active
+                and not GENERATION.queued
+                and GENERATION_QUEUE.empty()
+                and not forge_post_in_progress()
+                and not OPTIONAL_MODULES_ACTIVE.is_set()
+                and not any(not job.confirmed for job in list(PENDING_CANCELLATIONS.values()))
+            ):
+                LOGGER.info("Shutting down after %.0f seconds of inactivity", idle)
+                WORKER_STOP.set()
+                BACKEND_MONITOR_WAKE.set()
+            else:
+                continue
+        # Пустое подключение будит accept().
+        try:
+            with socket.create_connection((API_HOST, API_RECEIVE_PORT), timeout=1):
                 pass
-            return
+        except OSError:
+            pass
+        return
 
 
 def load_runtime_file() -> None:

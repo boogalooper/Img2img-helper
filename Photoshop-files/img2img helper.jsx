@@ -33,7 +33,7 @@ var APP = {
 		property: "generationSettings"
 	}
 },
-	VER = "0.273",
+	VER = "0.277",
 	// true всегда открывает окно и отключает распознавание Actions.
 	DEBUG_FIRST_LAUNCH_WITH_INTERFACE = false,
 	API_FILE = "img2img-api",
@@ -41,7 +41,7 @@ var APP = {
 	API_PORT_SEND = 6380,
 	API_PORT_LISTEN = 6381,
 	API_PROTOCOL = 3,
-	API_BUILD_ID = "0.272-runtime",
+	API_BUILD_ID = "0.277-runtime",
 	// Пользовательские runtime-таймауты имеют те же default/границы в JSX и Python.
 	GENERATION_TIMEOUT_DEFAULT = 20 * 60,
 	GENERATION_TIMEOUT_MIN = 30,
@@ -243,13 +243,12 @@ function init() {
 		globalSettings.load();
 		settingsWarnings = settingsWarnings.concat(globalSettings.consumeLoadWarnings());
 		cfg.copySharedLibrariesFrom(globalSettings);
-		// History belongs to global settings, including recorded Action/DESC playback.
+		// Per-schema histories stay in local settings, outside recorded Action/DESC snapshots.
 		cfg.copyPromptUndoFrom(globalSettings);
 		cfg.copyPythonRuntimeSettingsFrom(globalSettings);
 		cfg.copyGlobalPreferencesFrom(globalSettings);
 	}
 	settingsReady = true;
-	cfg.cleanReferenceHistory();
 	var environmentMode = (!actionPlaybackMode && !DEBUG_FIRST_LAUNCH_WITH_INTERFACE)
 			? $.getenv(APP.dialogEnvKey)
 			: null,
@@ -321,8 +320,6 @@ function init() {
 			allowFastInitialLoad = !backendChangedAtStartup && !settingsWarnings.length &&
 				(!showInterface || hasCachedForgeSelection),
 			initial = backend.loadInitialData(startupProgress, allowFastInitialLoad);
-		if (actionUsesRecordedSettings && globalSettings)
-			cfg.copyPromptUndoFrom(globalSettings);
 		initial.notices = settingsWarnings.concat(initial.notices instanceof Array ? initial.notices : []);
 		if (backendChangedAtStartup || initial.forceDialog || initial.notices.length ||
 			(initial.emptyDropdownIds instanceof Array && initial.emptyDropdownIds.length)) {
@@ -1359,7 +1356,8 @@ function mainDialog(selection, initial, responseSeconds) {
 		}
 		var dynamicOptions = {
 			backend: backend.schemaBackend(state.schema),
-			profile: profile
+			profile: profile,
+			schema: state.schema
 		};
 		state.controls[definition.id] = ui.addDynamic(parent, displayDefinition, stored, preferredWidth, dynamicOptions);
 	}
@@ -2349,6 +2347,23 @@ function hasDeclaredForgeLoras(schema) {
 // Отвечает за экспорт выделения, формирование запроса, progress, получение
 // результата, размещение слоя, маску и метаданные.
 // ---
+function isGenerationResultPath(path, requestId, backendId) {
+	if (typeof path != "string" || !requestId || !/\.(jpg|jpeg|png|webp)$/i.test(path)) return false;
+	var file = new File(path), normalized = file.fsName.replace(/\\/g, "/"),
+		temp = img2imgRuntimeFolder().fsName.replace(/\\/g, "/") + "/tmp/generation/",
+		name = normalized.substr(normalized.lastIndexOf("/") + 1);
+	if (normalized.toLowerCase().indexOf(temp.toLowerCase()) === 0 &&
+		name.replace(/\.[^.]*$/, "") == requestId && normalized.length == temp.length + name.length)
+		return true;
+	if (backendId != BACKEND_COMFY) return false;
+	// Comfy can return the original output without a disk copy.
+	var marker = "/img2imghelper/", index = normalized.toLowerCase().lastIndexOf(marker);
+	if (index < 0) return false;
+	var parts = normalized.substr(index + marker.length).split("/");
+	for (var i = 0; i < parts.length; i++)
+		if (parts[i].indexOf(requestId) === 0 && !/^[0-9]/.test(parts[i].substr(requestId.length))) return true;
+	return false;
+}
 function GenerationRuntime() {
 	var placementResultFile = null,
 		placementSelection = null;
@@ -2434,7 +2449,8 @@ function GenerationRuntime() {
 			if (directComfyFolder) {
 				try {
 					exportedFiles = exportSelectionFiles(selection, width, height, requestId, inpaintMode, directComfyFolder);
-				} catch (_) {
+				} catch (directError) {
+					if (isUserCancellation(directError)) throw directError;
 					// Путь мог устареть после перезапуска ComfyUI или оказаться
 					// недоступным Photoshop. Временный файл сохранит HTTP-fallback.
 					exportedFiles = exportSelectionFiles(selection, width, height, requestId, inpaintMode, "");
@@ -2485,7 +2501,7 @@ function GenerationRuntime() {
 				timingKey = currentBackend + ":" + String(schema.workflow_id || schema.workspace_id || schema.relative_path || "default");
 			// В историю попадают только полные значения при запуске генерации.
 			// Экспорт DESC и редактирование главного окна сюда не заходят.
-			action.rememberGenerationPrompts(values);
+			action.rememberGenerationPrompts(values, schema);
 			generationProgress.begin({
 				command: command,
 				titles: progressTitles,
@@ -2497,17 +2513,22 @@ function GenerationRuntime() {
 			try {
 				progressCompleted = app.doProgress(progressTitles.window, "runGenerationProgress()");
 			} catch (progressError) {
+				generationProgress.cancel();
 				if (!isUserCancellation(progressError)) throw progressError;
 				progressCompleted = false;
 			}
 			var progressResult = generationProgress.getResult();
 			if (progressCompleted === false || isUserCancellation(progressResult)) {
+				if (progressCompleted === false) generationProgress.cancel();
 				throw userCancellationError();
 			}
 			if (!progressResult) throw new Error(str.errNoResult);
 			if (progressResult.type == "error") throw new Error(apiErrorText(progressResult));
 			var answer = progressResult.message,
-				resultPath = typeof answer == "object" ? answer.path : answer;
+				resultPath = isObjectMap(answer) ? answer.path : "";
+			// Only files owned by this request may reach the cleanup in finally.
+			if (!isGenerationResultPath(resultPath, requestId, currentBackend))
+				throw new Error(str.errApiInvalidAnswer);
 			resultFile = new File(resultPath);
 			if (!resultFile.exists) throw new Error(str.errResultFile + "\n" + resultPath);
 			// Метаданные записывают именно отправленные значения и профиль
@@ -2710,6 +2731,8 @@ function GenerationRuntime() {
 				doc.deleteLayer();
 			}
 			doc.saveACopy(inputFile);
+			if (!inputFile.exists || !inputFile.length) throw new Error(str.errSaveJpeg);
+			if (maskFile && (!maskFile.exists || !maskFile.length)) throw new Error(str.errSaveMask);
 		} catch (exportError) {
 			try { if (inputFile.exists) inputFile.remove(); } catch (_) { }
 			try { if (maskFile && maskFile.exists) maskFile.remove(); } catch (_) { }
@@ -2730,8 +2753,6 @@ function GenerationRuntime() {
 			}
 			if (c) try { doc.setProperty("center", c); } catch (_) { }
 		}
-		if (!inputFile.exists) throw new Error(inpaintMode == "input_alpha" ? str.errSavePng : str.errSaveJpeg);
-		if (maskFile && !maskFile.exists) throw new Error(str.errSaveMask);
 		return { input: inputFile, mask: maskFile };
 		function resizeDocument(targetWidth, targetHeight) {
 			var size = doc.pixelDimensions();
@@ -2978,8 +2999,8 @@ function ActionRuntime() {
 		cfg.save();
 		cfg.saveToAction();
 	};
-	this.rememberGenerationPrompts = function (values) {
-		if (!cfg.rememberGenerationPrompts(values)) return;
+	this.rememberGenerationPrompts = function (values, schema) {
+		if (!cfg.rememberGenerationPrompts(values, schema)) return;
 		// Записанный Action/DESC не заменяет текущие профили и параметры ПК.
 		if (globalSettings) {
 			cfg.copyPromptUndoTo(globalSettings);
@@ -3070,7 +3091,7 @@ function BackendRuntime() {
 	function defaultForgeFolder() {
 		return forgeRuntimeFolder().fsName;
 	}
-	function ensureForgeFolder(promptUser) {
+	function ensureForgeFolder() {
 		var folder = forgeRuntimeFolder();
 		if (!folder.exists) return false;
 		cfg.forgeSchemasFolder = cfg.data.forgeSchemasFolder = folder.fsName;
@@ -3137,7 +3158,7 @@ function BackendRuntime() {
 		return { items: items, selected: selected };
 	}
 	function refreshForgeSchemas(progress) {
-		if (!ensureForgeFolder(true)) {
+		if (!ensureForgeFolder()) {
 			cfg.forgeCatalog = cfg.data.forgeCatalog = [];
 			return [];
 		}
@@ -3172,7 +3193,7 @@ function BackendRuntime() {
 		var presetId = String(cfg.selectedForgePreset || ""),
 			items = cfg.forgeCatalog instanceof Array ? cfg.forgeCatalog : [],
 			selected = findForgeSchema(items, presetId);
-		if (!presetId || !ensureForgeFolder(false)) return null;
+		if (!presetId || !ensureForgeFolder()) return null;
 		var fileName = String(selected && selected.file || presetId + ".json"),
 			file = new File(cfg.forgeSchemasFolder + "/" + fileName);
 		if (!file.exists) return null;
@@ -3231,9 +3252,12 @@ function BackendRuntime() {
 		return schema;
 	}
 	function mergeCatalog(base, update) {
-		var res = cloneObj(base || {}), key;
+		// Hydration copies control items. Keep the unmodified cache arrays here.
+		var res = {}, key;
+		base = base || {};
 		update = update || {};
-		for (key in update) if (update.hasOwnProperty(key)) res[key] = cloneObj(update[key]);
+		for (key in base) if (base.hasOwnProperty(key)) res[key] = base[key];
+		for (key in update) if (update.hasOwnProperty(key)) res[key] = update[key];
 		return res;
 	}
 	function requiredForgeSources(schema) {
@@ -3379,22 +3403,18 @@ function BackendRuntime() {
 		workflowAnalysisArgs = { workflow: workflow, profile: profile, force: !!force };
 		workflowAnalysisResult = null;
 		workflowAnalysisCancelled = false;
-		var progressCompleted;
 		try {
-			progressCompleted = app.doProgress(str.progressAnalyze, "runWorkflowAnalysisProgress()");
+			var completed = app.doProgress(str.progressAnalyze, "runWorkflowAnalysisProgress()");
+			if (completed === false || workflowAnalysisCancelled) throw userCancellationError();
+			if (!workflowAnalysisResult) throw new Error(str.errEmptyApiAnswer);
+			return workflowAnalysisResult;
 		} catch (progressError) {
-			if (cancellationRequested) throw progressError;
-			if (!isUserCancellation(progressError)) throw progressError;
-			progressCompleted = false;
+			if (isUserCancellation(progressError)) throw userCancellationError();
+			throw progressError;
+		} finally {
+			workflowAnalysisArgs = workflowAnalysisResult = null;
+			workflowAnalysisCancelled = false;
 		}
-		var res = workflowAnalysisResult,
-			wasCancelled = workflowAnalysisCancelled;
-		workflowAnalysisArgs = null;
-		workflowAnalysisResult = null;
-		workflowAnalysisCancelled = false;
-		if (progressCompleted === false || wasCancelled) throw userCancellationError();
-		if (!res) throw new Error(str.errEmptyApiAnswer);
-		return res;
 	}
 	function runWorkflowAnalysisProgress() {
 		if (!app.doProgressSegmentTask(100, 0, 100, "workflowAnalysisStage()")) {
@@ -3426,7 +3446,7 @@ function BackendRuntime() {
 	this.normalizeActiveBackend = normalizeActiveBackend;
 	this.comfyFolderReady = comfyFolderReady;
 	this.defaultForgeFolder = defaultForgeFolder;
-	this.forgeFolderReady = function () { return ensureForgeFolder(false); };
+	this.forgeFolderReady = function () { return ensureForgeFolder(); };
 	this.refreshWorkflows = refreshWorkflows;
 	this.takeNotices = takeNotices;
 	this.validateSchemaSelections = validateSchemaSelections;
@@ -3717,7 +3737,7 @@ function MessageCenter() {
 // Фабрики возвращают контроллеры с getValue(), но сами живые ScriptUI-элементы
 // никогда не переносятся между окнами или пересозданными контейнерами.
 // ---
-// История полных промптов, общая для пресетов, отдельно для Prompt/Negative.
+// Последние полные промпты одной схемы, отдельно для Prompt/Negative.
 // Версия отличает её от прежних частичных checkpoint-строк: их не переносим.
 function cleanGenerationPromptHistory(value) {
 	var result = { generationHistoryVersion: 1, positive: [], negative: [] };
@@ -3736,10 +3756,33 @@ function cleanGenerationPromptHistory(value) {
 	}
 	return result;
 }
+// Истории хранятся по тем же идентификаторам, что и профили схем.
+// Префикс backend не позволяет Forge и ComfyUI с одинаковым id смешивать записи.
+function generationPromptHistoryKey(config, schema) {
+	var forge = schema ? schema.backend == BACKEND_FORGE : config.activeBackend == BACKEND_FORGE,
+		id = schema ? (forge
+			? schema.workspace_id || String(schema.workflow_id || "").replace(/^forge:/, "")
+			: schema.workflow_id)
+			: (forge ? config.selectedForgePreset : config.selectedWorkflow);
+	if (id === undefined || id === null || String(id) == "") return "";
+	return (forge ? "forge:" : "comfy:") + String(id);
+}
+function cleanSchemaPromptHistories(value) {
+	var result = { schemaHistoryVersion: 1, schemas: {} };
+	// Старую общую историю не переносим и не сохраняем.
+	if (!isObjectMap(value) || value.schemaHistoryVersion !== 1) return result;
+	var source = isObjectMap(value.schemas) ? value.schemas : {};
+	for (var key in source) if (source.hasOwnProperty(key) && /^(forge|comfy):.+$/.test(key)) {
+		var history = cleanGenerationPromptHistory(source[key]);
+		if (history.positive.length || history.negative.length) result.schemas[key] = history;
+	}
+	return result;
+}
+
 // Перемещение не удаляет записи. Черновик занимает отдельную временную
 // позицию и никогда не попадает в постоянную историю без генерации.
 function PromptHistoryCursor(entries, current) {
-	var items = entries.slice(0), position = items.length, draft = "", lastValue = "";
+	var items = entries, position = items.length, draft = "", lastValue = "";
 	this.reset = function (value) {
 		// Загруженный из Action/DESC промпт — текущий черновик. Совпадение
 		// со старой записью не должно скрывать новые записи от Ctrl+Z.
@@ -4844,7 +4887,7 @@ function UI() {
 		var context = schema.id == "negative_prompt" ? "negative" : "positive",
 			presetStore = cfg.getPromptPresetStore(context),
 			profile = options && options.profile ? options.profile : null,
-			history = new PromptHistoryCursor(cfg.getGenerationPromptHistory(context),
+			history = new PromptHistoryCursor(cfg.getGenerationPromptHistory(context, options && options.schema),
 				String(storedValue === undefined ? "" : storedValue)),
 			storedPresetName = profile && profile.selectedPromptPresets
 				? String(profile.selectedPromptPresets[context] || "")
@@ -4860,17 +4903,17 @@ function UI() {
 		updateControlState();
 		presetList.onChange = function () {
 			rememberSelectedPreset();
-			setPromptText(presets.applyPrompt(selectedPresetText()));
+			setPromptText(selectedPresetText());
 		};
 		refresh.onClick = function () {
-			setPromptText(presets.applyPrompt(selectedPresetText()));
+			setPromptText(selectedPresetText());
 		};
 		add.onClick = function () {
 			var currentName = presetList.selection ? presetList.selection.text : str.presetDefault,
 				name = messages.prompt(str.presetNamePrompt, currentName + str.presetCopy, str.presetNew);
 			name = name == null ? "" : String(name).replace(/^\s+|\s+$/g, "");
 			if (!name) return;
-			if (String(name).toLowerCase() == String(str.presetDefault).toLowerCase()) {
+			if (name == "__proto__" || name == "hasOwnProperty" || String(name).toLowerCase() == String(str.presetDefault).toLowerCase()) {
 				messages.error(str.errDefaultPreset);
 				return;
 			}
@@ -4957,7 +5000,9 @@ function UI() {
 			updateControlState();
 		}
 		function stepPromptHistory(direction) {
-			edit.text = history.step(String(edit.text), direction);
+			var current = String(edit.text), next = history.step(current, direction);
+			if (next == current) return;
+			edit.text = next;
 			updateControlState();
 			try { edit.active = true; } catch (_) { }
 		}
@@ -4993,7 +5038,6 @@ function UI() {
 		var bindings = schema && schema.bindings ? (schema.bindings.reference_images || []) : [];
 		if (!bindings.length) return;
 		if (!profile.referenceFiles) profile.referenceFiles = {};
-		cfg.cleanReferenceHistory();
 		for (var i = 0; i < bindings.length; i++) addReferenceControl(parent, bindings[i], i, bindings.length, profile);
 	}
 	function addHistoryFileDropdown(parent, options) {
@@ -5077,7 +5121,6 @@ function UI() {
 		if (!capabilities.image_stitch) return;
 		if (!profile.imageStitchInputs || !(profile.imageStitchInputs instanceof Array)) profile.imageStitchInputs = ["", "", ""];
 		while (profile.imageStitchInputs.length < 3) profile.imageStitchInputs.push("");
-		cfg.cleanReferenceHistory();
 		var enabled = profile.values.hasOwnProperty("image_stitch")
 				? toBooleanValue(profile.values.image_stitch)
 				: toBooleanValue(schema.image_stitch_default),
@@ -5350,10 +5393,12 @@ function GenerationProgress() {
 		delayKey = "",
 		delayMax = GENERATION_RUN_DEFAULT_EXPECTED_MS,
 		requestId = null,
+		started = false,
 		cancellationRequested = false;
 	this.begin = function (options) {
 		options = options || {};
 		payload = options.command || null;
+		started = false;
 		res = null;
 		firstAnswer = null;
 		cancellationRequested = false;
@@ -5380,21 +5425,21 @@ function GenerationProgress() {
 			)) return cancelProgress();
 			return true;
 		} catch (progressError) {
-			if (cancellationRequested) throw progressError;
-			if (!isUserCancellation(progressError)) {
-                cancellationRequested = true;
-                try { api.cancelGeneration(requestId); } catch (_) { }
-				throw progressError;
-			}
-			return cancelProgress();
+			cancelProgress();
+			if (!isUserCancellation(progressError)) throw progressError;
+			return false;
 		}
 	};
 	function cancelProgress() {
-		cancellationRequested = true;
+		if (started && !cancellationRequested) {
+			cancellationRequested = true;
+			// При ошибке cancelGeneration уже отправляет резервный interrupt.
+			try { api.cancelGeneration(requestId); } catch (_) { }
+		}
 		res = { type: "cancelled", message: "" };
-		api.cancelGeneration(requestId);
 		return false;
 	}
+	this.cancel = cancelProgress;
 	this.stageOne = function () {
 		// Photoshop may defer a plain changeProgressText() until a later UI cycle.
 		// Prime the first stage through one real progress task before sending the
@@ -5406,6 +5451,7 @@ function GenerationProgress() {
 		var prepareTimeout = cfg.generationTimeout * 1000,
 			answer = api.startGeneration({
 				command: payload,
+				onSent: function () { started = true; },
 				timeout: prepareTimeout,
 				title: prepareLabel,
 				max: GENERATION_PREPARE_EXPECTED_MS,
@@ -5427,13 +5473,14 @@ function GenerationProgress() {
 			delayKey: delayKey,
 			requestId: requestId
 		});
-		res = answer === false ? false : answer;
+		res = answer;
 		return answer !== false;
 	};
     this.wasCancelled = function () { return cancellationRequested; };
 	this.getResult = function () { return res; };
 	this.clear = function () {
 		payload = null;
+		started = false;
 		res = null;
 		firstAnswer = null;
 		cancellationRequested = false;
@@ -5581,7 +5628,7 @@ function LayerMetadata() {
 				value = null;
 			try { value = jsonParse(source); }
 			catch (_) { value = null; }
-			if (!isObjectMap(value)) return null;
+			if (!isObjectMap(value) || (value.backend != BACKEND_COMFY && value.backend != BACKEND_FORGE)) return null;
 			if (value.backend == BACKEND_COMFY && !value.workflow_id && !value.relative_path) return null;
 			if (value.backend == BACKEND_FORGE && !value.workspace_id) return null;
 			return value;
@@ -5673,7 +5720,7 @@ function BridgeApi() {
 		} catch (_) {
 			// Cancellation must never trap Photoshop in the progress callback. The
 			// original translation is already detached from the UI at this point.
-			try { fire(makeCommand("cancel_translation", { request_id: requestId })); } catch (_) { }
+			try { fire(makeCommand("interrupt_translation", { request_id: requestId })); } catch (_) { }
 		}
 	};
 	this.updateSettings = function (enabled) {
@@ -5770,6 +5817,7 @@ function BridgeApi() {
 	this.startGeneration = function (options) {
 		options = options || {};
 		return requestWithOptions(options.command, {
+			onSent: options.onSent,
 			timeout: options.timeout,
 			title: options.title,
 			max: options.max,
@@ -5777,8 +5825,7 @@ function BridgeApi() {
 			trackDelay: true,
 			delayKey: options.delayKey,
 			uiUpdateInterval: GENERATION_UI_UPDATE_INTERVAL,
-			socketPollSleep: GENERATION_SOCKET_POLL_SLEEP,
-			interruptOnTimeout: true
+			socketPollSleep: GENERATION_SOCKET_POLL_SLEEP
 		});
 	};
 	this.finishGeneration = function (options) {
@@ -5791,8 +5838,7 @@ function BridgeApi() {
 			delayKey: options.delayKey,
 			requestId: options.requestId,
 			uiUpdateInterval: GENERATION_UI_UPDATE_INTERVAL,
-			socketPollSleep: GENERATION_SOCKET_POLL_SLEEP,
-			interruptOnTimeout: true
+			socketPollSleep: GENERATION_SOCKET_POLL_SLEEP
 		});
 	};
 	function call(type, msg, timeout, progress) {
@@ -5814,6 +5860,7 @@ function BridgeApi() {
 		if (!listener.listen(API_PORT_LISTEN, "UTF-8")) throw new Error(str.errListenerPort + API_PORT_LISTEN + ".");
 		try {
 			sendCommand(command);
+			if (options.onSent) options.onSent();
 			options.expectedRequestId = command.request_id;
 			return pollListener(listener, options);
 		} finally {
@@ -5843,7 +5890,6 @@ function BridgeApi() {
 			trackDelay = !!options.trackDelay,
 			delayKey = options.delayKey,
 			expectedRequestId = options.expectedRequestId,
-			interruptOnTimeout = !!options.interruptOnTimeout,
 			cancelOnTimeout = options.cancelOnTimeout,
 			// UI cadence and socket cadence are intentionally independent. Legacy
 			// option names remain accepted for ordinary bridge calls.
@@ -5863,8 +5909,6 @@ function BridgeApi() {
 				listener.close();
 				if (typeof cancelOnTimeout == "function" && expectedRequestId) {
 					try { cancelOnTimeout(expectedRequestId); } catch (_) { }
-				} else if (interruptOnTimeout && expectedRequestId) {
-					self.cancelGeneration(expectedRequestId);
 				}
 				throw new Error(str.errApiTimeout);
 			}
@@ -5876,6 +5920,7 @@ function BridgeApi() {
 				var answer = null,
 					rawAnswer = "";
 				try {
+					connection.timeout = 10;
 					rawAnswer = connection.readln();
 					answer = jsonParse(rawAnswer);
 				} catch (parseError) {
@@ -5891,7 +5936,9 @@ function BridgeApi() {
 				}
 				if (expectedRequestId && String(answer.request_id || "") != String(expectedRequestId)) continue;
 				listener.close();
-				if (trackDelay && delayKey && interfaceWasShown) {
+				if (answer.protocol !== API_PROTOCOL || (answer.type != "answer" && answer.type != "error"))
+					throw new Error(str.errApiInvalidAnswer);
+				if (answer.type == "answer" && trackDelay && delayKey && interfaceWasShown) {
 					try { generationTimings.saveDelay(delayKey, t2 - t1); } catch (_) { }
 				}
 				return answer;
@@ -6255,11 +6302,18 @@ function Config() {
 				normalizeBaseProfile(store[profileId]);
 	}
 	function applyLoadedData(loaded) {
-		self.data = loaded ? mergeDefaults(defaultData(), loaded) : defaultData();
+		var defaults = defaultData();
+		// Пустая сохранённая библиотека означает удаление всех пресетов.
+		// Подставляем стандартные тексты только для отсутствующих разделов.
+		if (loaded && isObjectMap(loaded.promptPresets)) {
+			if (isObjectMap(loaded.promptPresets.positive)) defaults.promptPresets.positive = {};
+			if (isObjectMap(loaded.promptPresets.negative)) defaults.promptPresets.negative = {};
+		}
+		self.data = loaded ? mergeDefaults(defaults, loaded) : defaults;
 		self.bindProperties();
 		if (!self.resizePresets || !self.resizePresets.length)
 			self.resizePresets = self.data.resizePresets = presets.defaultResize();
-		self.promptUndo = self.data.promptUndo = cleanPromptUndo(self.promptUndo);
+		self.promptUndo = self.data.promptUndo = cleanSchemaPromptHistories(loaded && loaded.promptUndo);
 		normalizeProfileStore(self.workflowProfiles);
 		normalizeProfileStore(self.forgeProfiles);
 		self.cleanReferenceHistory();
@@ -6427,8 +6481,8 @@ function Config() {
 	}
 	function restoreBackup(primaryPath, backupPath) {
 		var primary = new File(primaryPath), backup = new File(backupPath);
-		if (primary.exists && !primary.remove()) return false;
-		return backup.exists && backup.rename(APP.settingsFile);
+		if (!backup.exists || (primary.exists && !primary.remove())) return false;
+		return backup.rename(APP.settingsFile);
 	}
 	this.consumeLoadWarnings = function () {
 		var res = loadWarnings;
@@ -6518,11 +6572,14 @@ function Config() {
 				if (!target.rename(backup.name)) throw new Error(operationError(str.errSettingsBackupFile, target));
 				moved = true;
 			}
-			if (!temp.rename((new File(targetPath)).name)) {
-				if (moved && !(new File(backupPath)).rename((new File(targetPath)).name))
+			var promoted = false;
+			try {
+				promoted = temp.rename((new File(targetPath)).name);
+			} finally {
+				if (!promoted && moved && !(new File(backupPath)).rename((new File(targetPath)).name))
 					throw new Error(str.errSettingsRestoreBackup + "\n" + backupPath);
-				throw new Error(operationError(str.errSettingsReplaceFile, new File(targetPath)));
 			}
+			if (!promoted) throw new Error(operationError(str.errSettingsReplaceFile, new File(targetPath)));
 			if (moved) try { (new File(backupPath)).remove(); } catch (_) { }
 		} finally {
 			// После rename File меняет свой путь: удаляем только исходный temp.
@@ -6555,6 +6612,7 @@ function Config() {
 			hadPrimary = file.exists,
 			primaryMoved = false,
 			promoted = false;
+		var wasRecovered = recoveredFromBackup;
 		if (cleanupDue) saveData.descSaveCount = 0;
 		else self.descSaveCount = self.data.descSaveCount = nextSaveCount;
 		try {
@@ -6577,8 +6635,6 @@ function Config() {
 				}
 			}
 			if (!(new File(tempPath)).rename(APP.settingsFile)) {
-				if (primaryMoved && !restoreBackup(primaryPath, backupPath))
-					throw new Error(str.errSettingsRestoreBackup + "\n" + backupPath);
 				throw new Error(operationError(str.errSettingsReplaceFile, new File(tempPath)));
 			}
 			promoted = true;
@@ -6591,15 +6647,14 @@ function Config() {
 				self.descSaveCount = self.data.descSaveCount = 0;
 			}
 		} catch (e) {
+			recoveredFromBackup = wasRecovered;
 			if (!cleanupDue) self.descSaveCount = self.data.descSaveCount = previousSaveCount;
-			if (promoted) {
-				if (primaryMoved) {
-					if (!restoreBackup(primaryPath, backupPath))
-						throw new Error(errorMessageText(e) + "\n\n" + str.errSettingsRestoreBackup + "\n" + backupPath);
-				} else {
-					var failedPrimary = new File(primaryPath);
-					if (failedPrimary.exists) try { failedPrimary.remove(); } catch (_) { }
-				}
+			if (primaryMoved) {
+				if (!restoreBackup(primaryPath, backupPath))
+					throw new Error(errorMessageText(e) + "\n\n" + str.errSettingsRestoreBackup + "\n" + backupPath);
+			} else if (promoted) {
+				var failedPrimary = new File(primaryPath);
+				if (failedPrimary.exists) try { failedPrimary.remove(); } catch (_) { }
 			}
 			var staleTemp = new File(tempPath);
 			if (staleTemp.exists) try { staleTemp.remove(); } catch (_) { }
@@ -6684,34 +6739,34 @@ function Config() {
 		self.getPromptPresetStore("negative");
 	};
 	this.copySharedLibrariesTo = function (targetConfig) {
-		if (!targetConfig) return;
-		targetConfig.referenceHistory = targetConfig.data.referenceHistory = cloneObj(self.referenceHistory instanceof Array ? self.referenceHistory : []);
-		targetConfig.cleanReferenceHistory();
-		targetConfig.promptPresets = targetConfig.data.promptPresets = cloneObj(self.promptPresets || presets.defaultPrompt());
-		targetConfig.getPromptPresetStore("positive");
-		targetConfig.getPromptPresetStore("negative");
+		if (targetConfig) targetConfig.copySharedLibrariesFrom(self);
 	};
 	this.copyPromptUndoFrom = function (sourceConfig) {
 		if (!sourceConfig) return;
-		self.promptUndo = self.data.promptUndo = cleanPromptUndo(sourceConfig.promptUndo);
+		self.promptUndo = self.data.promptUndo = cleanSchemaPromptHistories(sourceConfig.promptUndo);
 	};
 	this.copyPromptUndoTo = function (targetConfig) {
-		if (!targetConfig) return;
-		targetConfig.promptUndo = targetConfig.data.promptUndo = cleanPromptUndo(self.promptUndo);
+		if (targetConfig) targetConfig.copyPromptUndoFrom(self);
 	};
-	function cleanPromptUndo(value) { return cleanGenerationPromptHistory(value); }
-	this.getGenerationPromptHistory = function (context) {
-		var saved = cleanPromptUndo(self.promptUndo);
-		return (context == "negative" ? saved.negative : saved.positive).slice(0);
+	this.getGenerationPromptHistory = function (context, schema) {
+		// Весь список нормализован при загрузке. Читаем только текущую схему.
+		var saved = self.promptUndo, key = generationPromptHistoryKey(self, schema),
+			history = saved && saved.schemaHistoryVersion === 1 && saved.schemas && saved.schemas[key],
+			items = history && history[context == "negative" ? "negative" : "positive"];
+		return items instanceof Array ? items.slice(0) : [];
 	};
-	this.rememberGenerationPrompts = function (values) {
+	this.rememberGenerationPrompts = function (values, schema) {
 		if (!isObjectMap(values)) return false;
-		var saved = cleanPromptUndo(self.promptUndo), changed = false,
+		var scopeKey = generationPromptHistoryKey(self, schema);
+		if (!scopeKey) return false;
+		var saved = self.promptUndo, changed = false,
+			history = saved.schemas.hasOwnProperty(scopeKey)
+				? saved.schemas[scopeKey] : cleanGenerationPromptHistory(null),
 			contexts = ["positive", "negative"];
 		for (var i = 0; i < contexts.length; i++) {
 			var context = contexts[i], key = context + "_prompt";
 			if (!values.hasOwnProperty(key) || typeof values[key] != "string") continue;
-			var text = values[key], items = saved[context];
+			var text = values[key], items = history[context];
 			if (items.length && items[items.length - 1] == text) continue;
 			for (var j = items.length - 1; j >= 0; j--)
 				if (items[j] == text) items.splice(j, 1);
@@ -6719,6 +6774,7 @@ function Config() {
 			while (items.length > PROMPT_HISTORY_LIMIT) items.shift();
 			changed = true;
 		}
+		if (changed) saved.schemas[scopeKey] = history;
 		self.promptUndo = self.data.promptUndo = saved;
 		return changed;
 	};
@@ -6781,14 +6837,14 @@ function Config() {
 			forgeCatalog: [],
 			referenceHistory: [],
 			promptPresets: presets.defaultPrompt(),
-			promptUndo: {},
+			promptUndo: cleanSchemaPromptHistories(null),
 			descSaveCount: 0
 		};
 	}
 	function mergeDefaults(defaults, loaded) {
 		if (!isObjectMap(loaded)) return defaults;
 		for (var key in loaded) if (loaded.hasOwnProperty(key)) {
-			if (isObjectMap(loaded[key]) && isObjectMap(defaults[key]))
+			if (key != "promptUndo" && isObjectMap(loaded[key]) && isObjectMap(defaults[key]))
 				defaults[key] = mergeDefaults(defaults[key], loaded[key]);
 			else defaults[key] = loaded[key];
 		}
@@ -7141,7 +7197,6 @@ function Locale() {
 		pythonLog: ["Лог: ", "Log: "],
 		errPythonStartA: ["Python API не запустился на ", "Python API did not start on "], errResultFile: ["Файл результата не найден:", "Result file not found:"],
 		errSaveJpeg: ["Photoshop не смог сохранить временный JPEG.", "Photoshop could not save the temporary JPEG."],
-		errSavePng: ["Photoshop не смог сохранить временный PNG с маской.", "Photoshop could not save the temporary PNG with a mask."],
 		errSaveMask: ["Photoshop не смог сохранить временную маску PNG.", "Photoshop could not save the temporary PNG mask."],
 		errInpaintMaskMissing: ["Для параметра «Маска inpaint» не найден подходящий вариант. В настройках workflow выберите MASK основной ноды LoadImage или ноду LoadImageMask.", "No suitable option was found for Inpaint mask. In Workflow settings, select the main LoadImage MASK or a LoadImageMask node."],
 		errInpaintInputDisconnected: ["MASK основной ноды LoadImage не используется в workflow. Подключите выход MASK к inpaint-ветке в ComfyUI или выберите другой вариант для параметра «Маска inpaint».", "The main LoadImage MASK is not used by the workflow. Connect its MASK output to the inpaint branch in ComfyUI or select another Inpaint mask option."],
@@ -7425,7 +7480,6 @@ function Presets() {
 		return config.promptPresets[context];
 	};
 	this.promptText = function (text) { return String(text || ""); };
-	this.applyPrompt = function (presetText) { return String(presetText || ""); };
 	this.createResize = function (name, minSide, maxMp) {
 		return { name: name, minSide: minSide, maxMp: maxMp };
 	};
@@ -7644,9 +7698,75 @@ function escapeJsonString(value) {
 			return "\\u" + code;
 		});
 }
+// В ExtendScript JSON.parse может отсутствовать. XMP и ответы API читаем
+// как данные, без выполнения выражений из документа или сокета.
 function jsonParse(text) {
 	if (text === null || text === undefined || text === "") return null;
-	return eval("(" + text + ")");
+	text = String(text).replace(/^\uFEFF/, "");
+	var pos = 0, special = /["\\\x00-\x1f]/g,
+		token = /true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+		escapes = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+	function invalid() { throw new Error("Invalid JSON (" + pos + ")"); }
+	function peek() {
+		while (pos < text.length && " \t\r\n".indexOf(text.charAt(pos)) >= 0) pos++;
+		return text.charAt(pos);
+	}
+	function readString() {
+		if (text.charAt(pos++) != '"') invalid();
+		var parts = [], match, code, ch;
+		for (;;) {
+			special.lastIndex = pos;
+			match = special.exec(text);
+			if (!match) invalid();
+			parts.push(text.substring(pos, match.index));
+			pos = match.index + 1;
+			if (match[0] == '"') return parts.join("");
+			if (match[0] != "\\") invalid();
+			ch = text.charAt(pos++);
+			if (ch == "u") {
+				code = text.substr(pos, 4);
+				if (!/^[0-9a-fA-F]{4}$/.test(code)) invalid();
+				parts.push(String.fromCharCode(parseInt(code, 16)));
+				pos += 4;
+			} else if (escapes.hasOwnProperty(ch)) parts.push(escapes[ch]);
+			else invalid();
+		}
+	}
+	function readValue(depth) {
+		if (depth > 128) invalid();
+		var ch = peek(), array = ch == "[", end = array ? "]" : "}", result, key, match;
+		if (ch == '"') return readString();
+		if (array || ch == "{") {
+			result = array ? [] : {};
+			pos++;
+			if (peek() == end) { pos++; return result; }
+			for (;;) {
+				if (array) result.push(readValue(depth + 1));
+				else {
+					peek();
+					key = readString();
+					if (key == "__proto__" || key == "hasOwnProperty" || peek() != ":") invalid();
+					pos++;
+					result[key] = readValue(depth + 1);
+				}
+				ch = peek();
+				pos++;
+				if (ch == end) return result;
+				if (ch != ",") invalid();
+			}
+		}
+		token.lastIndex = pos;
+		match = token.exec(text);
+		if (!match || match.index != pos) invalid();
+		pos += match[0].length;
+		if (match[0] == "null") return null;
+		if (match[0] == "true") return true;
+		if (match[0] == "false") return false;
+		return Number(match[0]);
+	}
+	var value = readValue(0);
+	if (peek() != "") invalid();
+	return value;
 }
 
 // Private runtime: all executable files and Forge schemas are installed in venv.
